@@ -118,24 +118,57 @@ def list_drafts(user=Depends(actor), db=Depends(get_db, scope="function")):
         Record.owner == user.key).order_by(Record.updated.desc()).limit(100))]
 
 
+# Use only literal observations, not model text or procedural questions.
+_DRAFT_QUESTION = re.compile(
+    r"[？?]|什么|多少|为何|是否|能否|怎么|如何|怎样|怎么办|哪(?:里|些|个|项)|"
+    r"^\s*(?:请问|请(?:帮|查找|解释|给出|告诉)|然后呢|还有呢)|(?:步骤|方法|原因)呢$|"
+    r"\b(?:what|which|why|how)\b", re.I
+)
+
+
+def draft_observations(turns, start):
+    notes = {}
+    for row in turns:
+        if row.data["sequence"] < start:
+            continue
+        for sentence in re.split(r"(?<=[。！？!?；;])|\n+", row.data["text"]):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            if not _DRAFT_QUESTION.search(sentence):
+                notes[sentence] = None
+                continue
+            # Keep a factual prefix in "电机在负载下出现异响，应该怎么检查？".
+            clauses = re.split(r"([，,])", sentence)
+            prefix = ""
+            for i in range(0, len(clauses), 2):
+                if _DRAFT_QUESTION.search(clauses[i]):
+                    break
+                prefix += (clauses[i - 1] if i else "") + clauses[i]
+            if prefix.strip():
+                notes[prefix.strip()] = None
+    return "\n".join(notes)[-8000:]
+
+
 @router.post("/drafts", status_code=201)
 def create(body: DraftCreate, request: Request, user=Depends(actor), db=Depends(get_db, scope="function")):
     session = active_session(db, user, body.sessionId, lock=True)
     device = device_for(db, user, session.data["deviceId"])
-    turns = session_turns(db, user.org, session)
+    turns = [row for row in session_turns(db, user.org, session)
+             if row.status == "done" and row.data.get("decision") not in {"error", "expired"}]
     if not turns:
         fail(422, "MISSING_CONTEXT", "请先描述现场情况")
     existing = find(db, user.org, "draft", key=session.id)
     if existing:
         return view(db, user, existing)
     last = turns[-1]
-    symptom = "\n".join(row.data["text"] for row in turns)[-8000:]
     last_codes = fault_codes(last.data["text"], device)
     context_start = last.data.get("contextStart")
     if context_start is None:
         previous, _, _ = question_context(turns[:-1], last.data["text"],
                                           last_codes or symptom_signals(last.data["text"]))
         context_start = previous[0].data["sequence"] if previous else last.data["sequence"]
+    symptom = draft_observations(turns, context_start)
     context_codes = {code_key(code): code for turn in turns if turn.data["sequence"] >= context_start
                      for code in fault_codes(turn.data["text"], device)}
     fault = next(iter(context_codes.values())) if len(context_codes) == 1 else ""
@@ -143,7 +176,7 @@ def create(body: DraftCreate, request: Request, user=Depends(actor), db=Depends(
     fields = {"symptom": symptom, "faultCode": fault, "cause": "", "actions": "", "result": ""}
     row = add(db, user.org, "draft", key=session.id, owner=user.key, status="draft", sessionId=session.id,
               turnId=last.id, device={key: device[key] for key in ("id", "name", "number", "model", "batch", "location")},
-              fields=fields, origins={"symptom": "会话现场描述", "faultCode": fault_origin,
+              fields=fields, origins={"symptom": "会话现场描述" if symptom else "", "faultCode": fault_origin,
                                      "device": "设备台账"}, changes=[], snapshot=None)
     audit(db, user.org, user, "生成工单草稿", row.id, request.state.request_id)
     return view(db, user, row)
@@ -200,8 +233,10 @@ def attach(draft_id: str, revisionId: int, request: Request, file: UploadFile = 
                 check = subprocess.run([cfg.clamav_command, "--no-summary", str(path)], timeout=30, capture_output=True)
             except (OSError, subprocess.TimeoutExpired):
                 fail(503, "SCAN_UNAVAILABLE", "附件扫描服务暂不可用")
-            if check.returncode:
+            if check.returncode == 1:
                 fail(422, "SCAN_FAILED", "附件扫描未通过")
+            if check.returncode != 0:
+                fail(503, "SCAN_UNAVAILABLE", "附件扫描服务暂不可用")
     elif not user.data.get("demo"):
         fail(503, "SCAN_UNAVAILABLE", "请配置附件扫描服务")
     add(db, user.org, "attachment", owner=row.id, status="ready", filename=filename,

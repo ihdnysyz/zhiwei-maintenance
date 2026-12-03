@@ -54,7 +54,13 @@ async def request_error(request, exc):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
-    fields = [".".join(map(str, entry["loc"][1:])) for entry in exc.errors()[:5]]
+    errors = exc.errors()[:5]
+    if any(entry["loc"] == ("body", "text") and entry["type"] == "string_too_long"
+           for entry in errors):
+        maximum = next(entry["ctx"]["max_length"] for entry in errors
+                       if entry["loc"] == ("body", "text") and entry["type"] == "string_too_long")
+        return JSONResponse(error(request, "TEXT_TOO_LONG", f"内容最多 {maximum} 个字符，请删减后再发送"), 422)
+    fields = [".".join(map(str, entry["loc"][1:])) for entry in errors]
     return JSONResponse(error(request, "VALIDATION", "请检查输入参数 " + "、".join(fields)), 422)
 
 

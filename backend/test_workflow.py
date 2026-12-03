@@ -237,7 +237,7 @@ def test_import_review_ask_and_close_workorder(services, monkeypatch):
     draft = post(client, "/drafts", {"sessionId": session["id"]}, 201)
     draft_url = f"/drafts/{draft['id']}"
     post(client, draft_url + "/confirm", {"revision": draft["revision"]}, 422)
-    fields = dict(cause="演示原因", actions="演示处置", result="演示结果")
+    fields = dict(symptom="测试台显示 K81", cause="演示原因", actions="演示处置", result="演示结果")
     response = client.patch("/api/v1" + draft_url, json={"fields": fields, "revision": draft["revision"]})
     assert response.status_code == 200, response.text
     draft = response.json()
@@ -290,6 +290,7 @@ def test_import_review_ask_and_close_workorder(services, monkeypatch):
     do_job(worker, "parse")
     case = get(client, f"/sources/{case['id']}")
     assert "13812345678" not in case["chunks"][0]["text"]
+    assert case["canReview"] is False
     assert get(client, "/completed")[0]["caseSource"] == dict(id=case["id"], status="review", active=False)
     assert any(event["action"] == "案例校验完成，已送独立审核" and event["actor"] == "worker"
                for event in case["operationHistory"])
@@ -299,6 +300,7 @@ def test_import_review_ask_and_close_workorder(services, monkeypatch):
     assert get(client, draft_url)["caseProgress"] == {"status": "review", "sourceId": None}
     case_url = f"/sources/{case['id']}/actions"
     post(client, "/auth/demo", {"role": "expert"})
+    assert get(client, f"/sources/{case['id']}")["canReview"] is True
     case = post(client, case_url, dict(action="reject", revision=case["revision"], note="补充验收记录"))
     assert case["status"] == "returned"
     assert get(client, "/completed")[0]["caseSource"] == dict(id=case["id"], status="returned", active=False)
@@ -1278,8 +1280,8 @@ def test_automatic_import_preserves_scheduled_change_and_rejects_failed_file(ser
     do_job(worker, "parse")
     details = get(client, f"/sources/{new}")
     assert details["active"] and not get(client, path)["active"]
-    assert any(scope["sourceId"] == new and scope["end"] == scheduled for scope in details["scopes"])
-    assert any(scope["sourceId"] == old and scope["start"] == scheduled for scope in details["scopes"])
+    assert any(scope["sourceId"] == new and scope["end"] and datetime.fromisoformat(scope["end"]) == datetime.fromisoformat(scheduled) for scope in details["scopes"])
+    assert any(scope["sourceId"] == old and datetime.fromisoformat(scope["start"]) == datetime.fromisoformat(scheduled) for scope in details["scopes"])
     rejected = upload(client, {**info, "version": "3"}, "  \n ")["items"][0]["sourceId"]
     do_job(worker, "parse")
     failed = get(client, f"/sources/{rejected}")
@@ -1409,13 +1411,21 @@ def test_stream_error_releases_turn_for_retry(services, monkeypatch):
     def fail_answer(*args):
         raise RuntimeError("simulated failure")
 
+    body = {"text": "E07", "clientMessageId": uuid4().hex}
     with monkeypatch.context() as patch:
         patch.setattr(conversations, "answer_turn", fail_answer)
-        failed = client.post(path, json={"text": "E07", "clientMessageId": uuid4().hex})
+        failed = client.post(path, json=body)
         assert "event: error" in failed.text
-    assert get(client, f"/sessions/{session['id']}")["turns"][0]["decision"] == "error"
-    retry = client.post(path, json={"text": "E07", "clientMessageId": uuid4().hex})
+    view = f"/sessions/{session['id']}"
+    initial = get(client, view)["turns"][0]
+    assert initial["decision"] == "error"
+    retry = client.post(path, json=body)
     assert "event: done" in retry.text and "event: error" not in retry.text
+    replay = client.post(path, json=body)
+    assert replay.text.startswith("event: done")
+    saved = get(client, view)["turns"]
+    assert len(saved) == 1 and saved[0]["id"] == initial["id"] and saved[0]["decision"] != "error"
+    assert client.post(path, json={**body, "text": "另一条"}).status_code == 409
 
 
 def test_stream_uses_saved_model_configuration_and_verifies_citations(services, monkeypatch):
@@ -1497,3 +1507,311 @@ def test_embedding_only_probe_and_provider_key_isolation(services, monkeypatch):
             settings = find(db, "demo", "settings", key=model_config.SETTINGS_KEY)
             if settings:
                 db.delete(settings)
+
+
+@pytest.mark.parametrize("question,expected,missing", [
+    ("E07 和 ZZ999 分别是什么故障？", "E07", ["ZZ999"]),
+    ("E07 和 F99999 分别怎么处理？", "E07", ["F99999"]),
+    ("ZZ999 和 E07 分别是什么故障？", "E07", ["ZZ999"]),
+    ("ZZ999 和 F99999 分别是什么故障？", None, ["ZZ999", "F99999"]),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_mixed_fault_codes_keep_only_exact_scoped_evidence(services, question, expected, missing, stream):
+    client, worker = services
+    post(client, "/auth/demo", {"role": "tech"})
+    device = next(row for row in get(client, "/devices") if row["number"] == "TEST-DEVICE-1")
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    path = f"/sessions/{session['id']}/turns"
+    payload = {"text": question, "clientMessageId": uuid4().hex}
+    if stream:
+        response = client.post("/api/v1" + path + "/stream", json=payload)
+        block = next(line for line in reversed(response.text.splitlines()) if line.startswith("data: "))
+        turn = json.loads(block[6:])["turn"]
+    else:
+        queued = post(client, path, payload, 202)
+        do_job(worker, "turn")
+        turn = get(client, f"{path}/{queued['id']}")
+    for code in missing:
+        assert f"故障码 {code}：" in turn["answer"] and "未找到可核实的条目" in turn["answer"]
+    if expected:
+        assert turn["decision"] == "answer"
+        assert {item["number"] for item in turn["citations"]} == {"TEST-MAN-001"}
+        assert "温度告警" in turn["answer"]
+    else:
+        assert turn["decision"] == "no_evidence" and not turn["citations"]
+
+
+def test_draft_prefills_observations_not_questions_or_old_topic(services):
+    client, worker = services
+    post(client, "/auth/demo", {"role": "tech"})
+    device = next(row for row in get(client, "/devices") if row["number"] == "TEST-DEVICE-1")
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    path = f"/sessions/{session['id']}/turns"
+    for text in ("电机振动太大。", "面板显示 E07，应该怎么排查？", "那具体怎么排查？"):
+        post(client, path, {"text": text, "clientMessageId": uuid4().hex}, 202)
+        do_job(worker, "turn")
+    draft = post(client, "/drafts", {"sessionId": session["id"]}, 201)
+    assert draft["fields"]["symptom"] == "面板显示 E07"
+    assert draft["fields"]["faultCode"] == "E07"
+    assert draft["origins"]["symptom"] == "会话现场描述"
+
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    reply = client.post(f"/api/v1/sessions/{session['id']}/turns/stream",
+                        json={"text": "E07 是什么故障？", "clientMessageId": uuid4().hex})
+    assert "event: done" in reply.text
+    draft = post(client, "/drafts", {"sessionId": session["id"]}, 201)
+    assert draft["fields"]["symptom"] == "" and draft["fields"]["faultCode"] == "E07"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_question_length_boundary(services, stream):
+    client, worker = services
+    post(client, "/auth/demo", {"role": "tech"})
+    device = get(client, "/devices")[0]
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    session_path = f"/sessions/{session['id']}"
+    path = "/api/v1" + session_path + "/turns" + ("/stream" if stream else "")
+    rejected = client.post(path, json={"text": "🙂" * 3001, "clientMessageId": uuid4().hex})
+    assert rejected.status_code == 422 and rejected.json()["code"] == "TEXT_TOO_LONG"
+    assert "3000" in rejected.json()["message"] and get(client, session_path)["turns"] == []
+    accepted = client.post(path, json={"text": "🙂" * 3000, "clientMessageId": uuid4().hex})
+    assert accepted.status_code == (200 if stream else 202)
+    if not stream:
+        do_job(worker, "turn")
+    assert len(get(client, session_path)["turns"][0]["text"]) == 3000
+
+
+def test_mixed_fault_lookup_keeps_batch_isolation_at_low_top_k(services, monkeypatch):
+    from maintenance import conversations
+    client, worker = services
+    post(client, "/auth/demo", {"role": "library"})
+    for suffix, batch, fault, meaning in [
+        ("A", "A01", "F64931", "验收本批次的滤网状态提示"),
+        ("B", "A02", "F64932", "验收其他批次的专属提示"),
+    ]:
+        upload(client, dict(number=f"MAN-MIXED-BATCH-{suffix}", title=f"分批手册 {suffix}", version="1",
+                            model="IM-200", batch=batch, category="manual"),
+               f"故障码：{fault}\n故障含义：{meaning}。")
+        do_job(worker, "parse")
+    monkeypatch.setattr(conversations, "stored_ai_settings", lambda *a: {"topK": 1})
+    post(client, "/auth/demo", {"role": "tech"})
+    device = next(row for row in get(client, "/devices") if row["number"] == "TEST-DEVICE-1")
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+
+    def ask_many(text):
+        path = f"/api/v1/sessions/{session['id']}/turns/stream"
+        response = client.post(path, json={"text": text, "clientMessageId": uuid4().hex})
+        return json.loads(next(line[6:] for line in reversed(response.text.splitlines()) if line.startswith("data: ")))["turn"]
+
+    mixed = ask_many("F64931、F64932 和 E07 分别是什么故障？")
+    assert {item["number"] for item in mixed["citations"]} == {"MAN-MIXED-BATCH-A", "TEST-MAN-001"}
+    assert "故障码 F64932：当前设备的已生效手册中未找到" in mixed["answer"]
+    assert "其他批次的专属提示" not in mixed["answer"]
+    large = ask_many("、".join(f"F6493{i}" for i in range(9)) + " 分别是什么故障？")
+    assert large["decision"] == "clarify" and not large["citations"] and "最多核对 8 个" in large["answer"]
+
+
+def test_reindex_preserves_scopes_versions_review_and_existing_citations(services, monkeypatch):
+    from maintenance import worker as indexing
+    client, worker = services
+    post(client, "/auth/demo", {"role": "library"})
+    info = dict(number="REINDEX-SCOPE", title="重建范围实测", version="1.0", model="IM-200", batch="A01",
+                category="manual")
+    old = upload(client, info, "故障码：F71321\n故障含义：旧版蓝色标签缺失。")["items"][0]["sourceId"]
+    do_job(worker, "parse")
+    new = upload(client, {**info, "version": "1.1"},
+                 "故障码：F71321\n故障含义：新版黄色标签缺失。")["items"][0]["sourceId"]
+    do_job(worker, "parse")
+    old_path, new_path = f"/sources/{old}", f"/sources/{new}"
+    original = get(client, new_path)
+    assert original["active"] and not get(client, old_path)["active"]
+
+    post(client, "/auth/demo", {"role": "tech"})
+    device = next(row for row in get(client, "/devices") if row["number"] == "TEST-DEVICE-1")
+    wrong_batch = next(row for row in get(client, "/devices") if row["number"] == "TEST-DEVICE-2")
+    assert all(row["id"] not in {old, new} for row in get(client, f"/sources?deviceId={wrong_batch['id']}"))
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    turns = f"/sessions/{session['id']}/turns"
+    msg = post(client, turns, {"text": "F71321", "clientMessageId": uuid4().hex}, 202)
+    do_job(worker, "turn")
+    answer_path = f"{turns}/{msg['id']}"
+    original_answer = get(client, answer_path)
+    assert [reference["sourceId"] for reference in original_answer["citations"]] == [new]
+    post(client, new_path + "/reindex", code=403)
+
+    post(client, "/auth/demo", {"role": "library"})
+    # Single-index test intentionally targets the superseded edition. Duplicates must enqueue once.
+    assert post(client, old_path + "/reindex", code=202)["reindexState"] == "queued"
+    assert post(client, old_path + "/reindex", code=202)["reindexState"] == "queued"
+    do_job(worker, "reindex")
+    assert worker.claim() is None
+    assert get(client, new_path)["active"] and not get(client, old_path)["active"]
+    assert get(client, new_path)["scopes"] == original["scopes"]
+
+    # The historical answer must remain citeable during and after an atomic vector flip.
+    assert post(client, new_path + "/reindex", code=202)["status"] == "published"
+    post(client, "/auth/demo", {"role": "tech"})
+    assert get(client, answer_path) == original_answer
+    do_job(worker, "reindex")
+    assert get(client, answer_path) == original_answer
+
+    post(client, "/auth/demo", {"role": "library"})
+    withdrawn = post(client, new_path + "/actions",
+                     {"revision": get(client, new_path)["revision"], "action": "block"})
+    assert withdrawn["status"] == "withdrawn"
+    scopes = get(client, new_path)["scopes"]
+    post(client, new_path + "/reindex", code=202)
+    with monkeypatch.context() as patch:
+        def bad_vector(*args):
+            raise RuntimeError("test vector failure")
+        patch.setattr(indexing, "embed_documents", bad_vector)
+        do_job(worker, "reindex")
+    failed = get(client, new_path)
+    assert failed["status"] == "withdrawn" and not failed["active"]
+    assert failed["reindexState"] == "failed" and failed["indexReady"]
+    assert failed["chunks"] == original["chunks"] and failed["scopes"] == scopes
+    assert post(client, "/sources/reindex-all", code=202)["queued"] > 1
+    while item := worker.claim():
+        assert item.kind == "reindex"
+        worker.run(item)
+    rebuilt = get(client, new_path)
+    assert rebuilt["status"] == "withdrawn" and rebuilt["reindexState"] == "done"
+    assert rebuilt["scopes"] == scopes and not get(client, old_path)["active"]
+    post(client, "/auth/demo", {"role": "tech"})
+    # Genuine withdrawal still hides evidence; retaining IDs does not bypass authorization.
+    assert get(client, answer_path)["decision"] == "expired"
+    assert not get(client, answer_path)["citations"]
+
+
+def test_reindex_preserves_manual_correction_and_requeues_stale_snapshot(services, monkeypatch):
+    from maintenance import worker as indexing
+    from maintenance.db import DB, add, enqueue
+    client, worker = services
+    post(client, "/auth/demo", {"role": "library"})
+    device = next(row for row in get(client, "/devices") if row["number"] == "TEST-DEVICE-1")
+    info = dict(number="REINDEX-CORRECTION", title="层次校核候选", version="1", model="IM-200",
+                category="manual", batch="A01")
+    with DB.begin() as db:
+        row = add(db, "demo", "source", key=info["number"] + ":1", owner="expert", status="queued",
+                  **info, filename="manual.txt", indexReady=False, publishOnParse=False,
+                  digest="synthetic-original", blob="故障码：F71322\n故障含义：原文件内容。".encode())
+        sid = row.id
+        enqueue(db, "demo", "parse", sid)
+    path = f"/sources/{sid}"
+    assert post(client, path + "/reindex", code=409)["code"] == "INDEX_NOT_READY"
+    do_job(worker, "parse")
+    record = get(client, path)
+    chunk = record["chunks"][0]["id"]
+    edit_path = f"{path}/chunks/{chunk}"
+
+    def correct(text, revision):
+        response = client.patch("/api/v1" + edit_path, json={"text": text, "revision": revision})
+        assert response.status_code == 200, response.text
+
+    correct("故障码：F71323\n故障含义：人工校正第一版。", record["revision"])
+    post(client, path + "/reindex", code=202)
+    original = indexing.read_reindex
+
+    def change_after_read(job):
+        snapshot = original(job)
+        correct("故障码：F71324\n故障含义：人工校正最新版本。", get(client, path)["revision"])
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr(indexing, "read_reindex", change_after_read)
+        do_job(worker, "reindex")
+    pending = get(client, path)
+    assert pending["reindexState"] == "queued" and "最新版本" in pending["chunks"][0]["text"]
+    do_job(worker, "reindex")
+    ready = get(client, path)
+    assert ready["reindexState"] == "done" and ready["status"] == "calibration"
+    assert ready["chunks"][0]["id"] == chunk and "最新版本" in ready["chunks"][0]["text"]
+    assert "F71324" in ready["indexedCodeExamples"] and "F71323" not in ready["indexedCodeExamples"]
+
+
+@pytest.mark.parametrize("source_batch, blocked_batch, expected_status", [
+    ("A01", "A01", "withdrawn"),
+    ("", "A01", "published"),
+])
+def test_legacy_pending_reindex_does_not_republish(services, source_batch, blocked_batch, expected_status):
+    from maintenance.db import DB, enqueue, find
+    client, worker = services
+    post(client, "/auth/demo", {"role": "library"})
+    meta = dict(number=f"REINDEX-LEGACY-{expected_status}", title="旧任务升级检查", version="1", model="IM-200",
+                category="manual", batch=source_batch)
+    sid = upload(client, meta, "故障码：F71325\n故障含义：旧任务升级样本。")["items"][0]["sourceId"]
+    do_job(worker, "parse")
+    path = f"/sources/{sid}"
+    original = get(client, path)
+    post(client, path + "/actions", {"revision": original["revision"], "action": "block", "batch": blocked_batch})
+    expected = get(client, path)
+    assert expected["status"] == expected_status
+    with DB.begin() as db:
+        row = find(db, "demo", "source", id=sid)
+        row.change("queued", indexReady=False, ragStage="queued")
+        enqueue(db, "demo", "parse", sid)
+    do_job(worker, "parse")
+    tested = get(client, path)
+    assert tested["status"] == expected_status and tested["active"] == expected["active"] and tested["indexReady"]
+    assert tested["scopes"] == expected["scopes"] and tested["chunks"] == original["chunks"]
+
+
+def test_import_finished_out_of_order_cannot_replace_later_active_version(services):
+    client, worker = services
+    post(client, "/auth/demo", {"role": "library"})
+    meta = dict(number="IMPORT-ORDER", title="并行导入顺序", version="1.0", model="IM-200",
+                batch="A01", category="manual")
+    old = upload(client, meta, "故障码：F71326\n故障含义：较早提交的数据。")["items"][0]["sourceId"]
+    new = upload(client, {**meta, "version": "1.1"},
+                 "故障码：F71326\n故障含义：稍后提交的生效数据。")["items"][0]["sourceId"]
+    old_job, new_job = worker.claim(), worker.claim()
+    assert old_job.target == old and new_job.target == new
+    worker.run(new_job)
+    expected = get(client, f"/sources/{new}")["scopes"]
+    worker.run(old_job)
+    row = get(client, f"/sources/{old}")
+    assert row["indexReady"] and row["status"] == "approved" and not row["active"]
+    assert get(client, f"/sources/{new}")["scopes"] == expected
+
+
+def test_retired_account_name_cannot_transfer_historical_ownership(services):
+    from maintenance.db import DB, audit
+    client, _ = services
+    post(client, "/auth/demo", {"role": "platform"})
+    item = {"username": "retired-test", "name": "验收账号", "role": "tech", "password": "retired-pass-123"}
+    post(client, "/accounts", item)
+    assert client.delete("/api/v1/accounts/retired-test").status_code == 204
+    assert all(account["key"] != "retired-test" for account in get(client, "/accounts"))
+    assert post(client, "/accounts", item, 409)["code"] == "ACCOUNT_RETIRED"
+    assert post(client, "/accounts/batch", {"accounts": [item]}, 409)["code"] == "ACCOUNT_RETIRED"
+    # A previous release may have left only an audit entry behind.
+    with DB.begin() as db:
+        audit(db, "demo", "platform", "删除账号", "retired-legacy-test")
+    legacy = {**item, "username": "retired-legacy-test"}
+    assert post(client, "/accounts", legacy, 409)["code"] == "ACCOUNT_RETIRED"
+    assert post(client, "/accounts/batch", {"accounts": [legacy]}, 409)["code"] == "ACCOUNT_RETIRED"
+
+@pytest.mark.parametrize("result, status, code", [(0, 201, None), (1, 422, "SCAN_FAILED"), (2, 503, "SCAN_UNAVAILABLE")])
+def test_attachment_scanner_return_codes(services, monkeypatch, result, status, code):
+    from subprocess import CompletedProcess
+    from maintenance import drafts
+
+    client, _ = services
+    post(client, "/auth/demo", {"role": "tech"})
+    device = get(client, "/devices")[0]
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    post(client, f"/sessions/{session['id']}/turns/stream", {"text": "现场显示 E07 温度告警。", "clientMessageId": uuid4().hex})
+    draft = post(client, "/drafts", {"sessionId": session["id"]}, 201)
+    path = f"/drafts/{draft['id']}"
+    monkeypatch.setattr(drafts.cfg, "clamav_command", "clamscan")
+    monkeypatch.setattr(drafts.subprocess, "run", lambda cmd, **_: CompletedProcess(cmd, result))
+    reply = client.post(f"/api/v1{path}/attachments", params={"revisionId": draft["revision"]},
+                        files={"file": ("sample.pdf", b"%PDF-sample", "application/pdf")})
+    assert reply.status_code == status
+    stored = get(client, path)
+    if code:
+        assert reply.json()["code"] == code
+        assert stored["revision"] == draft["revision"]
+        assert not stored["attachments"]
+    else:
+        assert len(stored["attachments"]) == 1

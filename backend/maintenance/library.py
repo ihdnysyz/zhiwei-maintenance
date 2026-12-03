@@ -13,7 +13,7 @@ from .common import actor, device_for, fail, get_db, need, permitted_device, rev
 from .db import Chunk, FaultIndex, Record, Scope, add, audit, audit_events, cfg, current_scopes, digest, enqueue, find, records, scopes, set_org
 from .knowledge import applicability, authorized_citation, fault_index_entries, model_approval_endpoint
 from .model_config import stored_ai_settings, get_ai_settings
-from .permissions import Perm, can_manage_knowledge, require_perm
+from .permissions import Perm, can_manage_knowledge, has_perm, require_perm
 from .rag import embed_documents, hybrid_search
 
 router = APIRouter()
@@ -159,17 +159,24 @@ def import_sources(request: Request, files: Annotated[list[UploadFile], File()],
     return batch.view()
 
 
+def queue_reindex(db, row):
+    if not row.data.get("indexReady") or row.status == "queued" or row.data.get("reindexState") == "queued":
+        return False
+    row.change(reindexState="queued", reindexError="")
+    enqueue(db, row.org, "reindex", row.id)
+    return True
+
+
 @router.post("/sources/{source_id}/reindex", status_code=202)
 def reindex_source(source_id: str, request: Request, user=Depends(actor), db=Depends(get_db, scope="function")):
     require_perm(user, Perm.KNOWLEDGE_MANAGE)
     row = need(find(db, user.org, "source", id=source_id, lock=True))
     if not permitted_device(user, row.data):
         fail(403, "SCOPE_DENIED", "资料超出设备范围")
-    if not row.blob:
-        fail(409, "NO_ORIGINAL", "该资料没有原始文件，无法重新切片与向量化")
-    row.change("queued", ragStage="queued", indexReady=False, error="")
-    enqueue(db, user.org, "parse", row.id)
-    audit(db, user.org, user, "重建RAG切片与向量", row.id, request.state.request_id)
+    if not row.data.get("indexReady") or row.status == "queued":
+        fail(409, "INDEX_NOT_READY", "资料尚未解析成功，请在导入记录中查看或重试")
+    if queue_reindex(db, row):
+        audit(db, user.org, user, "重建RAG向量索引", row.id, request.state.request_id)
     return row.view("digest", "approvedModelEndpoint")
 
 
@@ -177,12 +184,8 @@ def reindex_source(source_id: str, request: Request, user=Depends(actor), db=Dep
 def reindex_all_sources(request: Request, user=Depends(actor), db=Depends(get_db, scope="function")):
     require_perm(user, Perm.KNOWLEDGE_MANAGE)
     queued = 0
-    for row in db.scalars(records(user.org, "source")):
-        if not permitted_device(user, row.data) or not row.blob:
-            continue
-        if row.status != "queued":
-            row.change("queued", ragStage="queued", indexReady=False, error="")
-            enqueue(db, user.org, "parse", row.id)
+    for row in db.scalars(records(user.org, "source").order_by(Record.id).with_for_update()):
+        if permitted_device(user, row.data) and queue_reindex(db, row):
             queued += 1
     audit(db, user.org, user, "全量重建RAG索引", str(queued), request.state.request_id)
     return {"queued": queued}
@@ -299,6 +302,8 @@ def get_source(source_id: str, deviceId: str = "", user=Depends(actor), db=Depen
         declared_count = db.scalar(select(func.count()).select_from(declared_codes.subquery()))
         fields = {**row.view("digest", "approvedModelEndpoint"), "modelApprovalHost": host,
                   "externalModelApproved": bool(endpoint_key and endpoint_key == row.data.get("approvedModelEndpoint")),
+                  "canReview": has_perm(user, Perm.KNOWLEDGE_REVIEW) and row.status == "review"
+                               and user.key not in {row.owner, row.data.get("verifiedBy")},
                   "indexedCodeCount": db.scalar(select(func.count()).select_from(codes.subquery())),
                   "declaredCodeCount": declared_count,
                   "indexedCodeExamples": list(db.scalars((declared_codes if declared_count else codes)
@@ -401,6 +406,15 @@ def apply_publication_scope(db, source, *, bind=True, start_at="", end_at="", ba
         batch = batch_override.strip()
     matching = scopes(org).where(Scope.number == data["number"], Scope.model == data["model"], Scope.batch == batch)
     if until_scheduled:
+        # Multiple workers can finish imports out of upload order. An older import
+        # may fill a gap before a future schedule, but must not replace a newer
+        # edition that already governs this exact device selector.
+        current = db.scalar(matching.where(Scope.start <= start, (Scope.end.is_(None) | (Scope.end > start)))
+                            .order_by(Scope.start.desc()).limit(1))
+        prior = find(db, org, "source", id=current.source) if current else None
+        if prior and (prior.created, prior.id) > (source.created, source.id):
+            source.change("approved")
+            return False
         end = db.scalar(matching.with_only_columns(func.min(Scope.start)).where(Scope.start > start))
     matching = matching.where(Scope.end.is_(None) | (Scope.end > start))
     if end:
@@ -413,6 +427,7 @@ def apply_publication_scope(db, source, *, bind=True, start_at="", end_at="", ba
     db.add(Scope(org=org, status="bind" if bind else "block", number=data["number"],
                  source=source.id, model=data["model"], batch=batch, start=start, end=end))
     source.change("published" if bind or batch != data["batch"] else "withdrawn")
+    return True
 
 
 @router.post("/sources/{source_id}/actions")

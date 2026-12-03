@@ -261,7 +261,7 @@ def exercise(live_model, corpus):
         assert draft["fields"]["faultCode"] == ""
         path = f"drafts/{draft['id']}"
         request(client, "POST", path + "/confirm", 422, json={"revision": draft["revision"]})
-        fields = {"cause": "验收录入", "actions": "验收录入", "result": "验收录入"}
+        fields = {"symptom": "试点录入的现场现象", "cause": "验收录入", "actions": "验收录入", "result": "验收录入"}
         draft = request(client, "PATCH", path, json={"fields": fields, "revision": draft["revision"]}).json()
         confirmed = request(client, "POST", path + "/confirm",
                             json={"revision": draft["revision"], "number": "PILOT-CHECK-001"}).json()

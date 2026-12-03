@@ -14,6 +14,43 @@ const sessions = ref<Row[]>([])
 const session = ref<Row | null>(null)
 const deviceId = ref(store.devices[0]?.id || '')
 const question = ref(String(route.query.q || ''))
+const MAX_QUESTION = 3000
+const questionLength = computed(() => Array.from(question.value.trim()).length)
+const questionTooLong = computed(() => questionLength.value > MAX_QUESTION)
+const sendError = ref('')
+type PendingQuestion = { sessionId: string; clientMessageId: string; text: string }
+const retry = ref<PendingQuestion | null>(null)
+const matchingRetry = computed(() => retry.value?.sessionId === session.value?.id
+  && retry.value?.text === question.value.trim())
+
+function retryKey(sessionId: string) {
+  return JSON.stringify(['zhiwei-ask-retry', store.profile?.org, store.profile?.username, sessionId])
+}
+
+function saveRetry(value: PendingQuestion) {
+  retry.value = value
+  try { sessionStorage.setItem(retryKey(value.sessionId), JSON.stringify(value)) } catch { /* memory fallback */ }
+}
+
+function clearRetry(sessionId: string) {
+  if (retry.value?.sessionId === sessionId) retry.value = null
+  try { sessionStorage.removeItem(retryKey(sessionId)) } catch { /* memory fallback */ }
+}
+
+function restoreRetry(row: Row) {
+  let value: PendingQuestion | null = retry.value?.sessionId === row.id ? retry.value : null
+  try { value ||= JSON.parse(sessionStorage.getItem(retryKey(row.id)) || 'null') } catch { /* memory fallback */ }
+  if (!value || value.sessionId !== row.id || typeof value.text !== 'string'
+    || !/^[A-Za-z0-9_-]{8,64}$/.test(value.clientMessageId)) return
+  const saved = row.turns?.find((turn: Row) => turn.clientMessageId === value!.clientMessageId)
+  if (saved?.status === 'done' && saved.decision !== 'error') {
+    clearRetry(row.id)
+    return
+  }
+  retry.value = value
+  question.value = value.text
+  sendError.value = '上次问答未完成，已保留原问题。'
+}
 const evidence = ref<Row | null>(null)
 const note = ref('')
 const escalateTurn = ref<Row | null>(null)
@@ -53,6 +90,8 @@ function resetSession() {
   streamAbort?.abort()
   streamAbort = null
   session.value = null
+  retry.value = null
+  sendError.value = ''
   evidence.value = null
   escalateTurn.value = null
   loading.value = false
@@ -62,11 +101,15 @@ onMounted(() => history().catch(error => notice(errorMessage(error), true)))
 onUnmounted(() => { active = false; streamAbort?.abort() })
 
 watch(() => [route.params.id, route.query.q, route.query.device], async ([id, query, requestedDevice]) => {
+  // Canonicalizing a newly created conversation is not a conversation change.
+  if (session.value?.id === id && sending.value) return
   const generation = ++change
   streamAbort?.abort()
+  retry.value = null
+  sendError.value = ''
+  question.value = typeof query === 'string' ? query : ''
   evidence.value = null
   escalateTurn.value = null
-  if (query) question.value = String(query)
   if (!id) {
     session.value = null
     loading.value = false
@@ -74,7 +117,6 @@ watch(() => [route.params.id, route.query.q, route.query.device], async ([id, qu
     if (selected) deviceId.value = selected.id
     return
   }
-  if (session.value?.id === id && sending.value) return
   session.value = null
   loading.value = true
   try {
@@ -82,6 +124,7 @@ watch(() => [route.params.id, route.query.q, route.query.device], async ([id, qu
     if (!active || generation !== change) return
     session.value = row
     deviceId.value = row.deviceId
+    restoreRetry(row)
     safeScroll()
   } catch (error) {
     if (generation === change) notice(errorMessage(error), true)
@@ -116,11 +159,15 @@ function formatArgs(args: Record<string, any> | undefined) {
 
 async function send() {
   const text = question.value.trim()
-  if (!text || sending.value || loading.value || pending.value || !deviceId.value) return
+  if (!text || questionTooLong.value || sending.value || loading.value || (pending.value && !matchingRetry.value)
+    || !deviceId.value) return
   if (session.value && session.value.deviceId !== deviceId.value) resetSession()
   const generation = change
   const selectedDevice = deviceId.value
   sending.value = true
+  sendError.value = ''
+  let liveTurn: Row | null = null
+  let replacedTurn: Row | undefined
   try {
     let row = session.value
     if (!row) {
@@ -128,9 +175,10 @@ async function send() {
       if (!active || generation !== change) return
       session.value = { ...row, turns: [] }
     }
-    const clientMessageId = generateId()
+    const clientMessageId = matchingRetry.value && retry.value ? retry.value.clientMessageId : generateId()
+    saveRetry({ sessionId: row.id, clientMessageId, text })
     const tempId = 'stream-' + clientMessageId
-    const liveTurn: Row = {
+    const optimistic: Row = {
       id: tempId,
       revision: 1,
       status: 'streaming',
@@ -139,11 +187,19 @@ async function send() {
       reactSteps: [],
       engine: '',
       citations: [],
+      clientMessageId,
     }
-    session.value!.turns = [...(session.value!.turns || []), liveTurn]
+    liveTurn = optimistic
+    const turns = session.value!.turns || []
+    const existing = turns.findIndex((turn: Row) => turn.clientMessageId === clientMessageId)
+    if (existing === -1) session.value!.turns = [...turns, optimistic]
+    else {
+      replacedTurn = turns[existing]
+      turns[existing] = optimistic
+    }
     openTraces.value[tempId] = ['trace']
-    question.value = ''
     if (route.params.id !== row.id) await router.replace('/ask/' + row.id)
+    if (!active || generation !== change) return
     safeScroll()
 
     streamAbort = new AbortController()
@@ -155,7 +211,8 @@ async function send() {
     })
     if (!response.ok || !response.body) {
       const body = await response.json().catch(() => null)
-      throw new Error(body?.message || '流式问答启动失败')
+      throw new Error(response.status === 422 && questionTooLong.value
+        ? `问题最多 ${MAX_QUESTION} 个字符` : body?.message || '流式问答启动失败，请重试')
     }
 
     const reader = response.body.getReader()
@@ -174,14 +231,15 @@ async function send() {
       if (!dataLines.length) return
       currentEvent = evName || currentEvent
       const payload = JSON.parse(dataLines.join('\n'))
-      const target = session.value?.turns?.find((t: Row) => t.id === liveTurn.id)
+      const target = session.value?.turns?.find((t: Row) => t.id === optimistic.id)
       if (!target) return
 
       if (currentEvent === 'start') {
         const oldId = target.id
         target.id = payload.turnId
-        liveTurn.id = payload.turnId
+        optimistic.id = payload.turnId
         openTraces.value[payload.turnId] = openTraces.value[oldId] || ['trace']
+        delete openTraces.value[oldId]
       } else if (currentEvent === 'meta') {
         target.engine = payload.engine
       } else if (currentEvent === 'thought_delta') {
@@ -224,11 +282,16 @@ async function send() {
           safeScroll()
         }
       } else if (currentEvent === 'done' && payload.turn) {
+        if (payload.turn.status !== 'done' || payload.turn.decision === 'error') {
+          throw new Error('问答尚未完成，请重试')
+        }
         streamComplete = true
-        const idx = session.value!.turns.findIndex((t: Row) => t.id === liveTurn.id || t.id === payload.turn.id)
-        const wasCollapsed = Boolean(target._collapsedOnAnswer)
+        const idx = session.value!.turns.findIndex((t: Row) => t.clientMessageId === clientMessageId)
         if (idx >= 0) session.value!.turns[idx] = payload.turn
-        if (!wasCollapsed) openTraces.value[payload.turn.id] = []
+        if (optimistic.id !== payload.turn.id) delete openTraces.value[optimistic.id]
+        openTraces.value[payload.turn.id] = []
+        clearRetry(row.id)
+        question.value = ''
         safeScroll()
       } else if (currentEvent === 'error') {
         throw new Error(payload.message || '问答处理失败')
@@ -236,7 +299,10 @@ async function send() {
     }
 
     while (true) {
-      const { value, done } = await reader.read()
+      const { value, done } = await reader.read().catch(() => {
+        if (streamComplete) return { done: true, value: undefined }
+        throw new Error('问答连接中断，请重试')
+      })
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       const parts = buffer.split('\n\n')
@@ -251,9 +317,14 @@ async function send() {
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') return
     if (active && generation === change) {
-      notice(errorMessage(error), true)
-      if (session.value?.turns) {
-        session.value.turns = session.value.turns.filter((t: Row) => t.status !== 'streaming')
+      sendError.value = error instanceof TypeError ? '问答连接中断，请重试' : errorMessage(error)
+      if (liveTurn && session.value?.turns) {
+        const index = session.value.turns.findIndex((turn: Row) => turn.clientMessageId === liveTurn!.clientMessageId)
+        if (index >= 0) {
+          if (replacedTurn) session.value.turns[index] = replacedTurn
+          else session.value.turns.splice(index, 1)
+        }
+        delete openTraces.value[liveTurn.id]
       }
     }
   } finally {
@@ -283,6 +354,7 @@ async function deleteSession() {
   try {
     await request('/sessions/' + id, 'DELETE')
     removedIds.add(id)
+    clearRetry(id)
     sessions.value = sessions.value.filter(row => row.id !== id)
     if (route.params.id === id || session.value?.id === id) {
       resetSession()
@@ -452,12 +524,15 @@ async function escalate() {
           <div ref="bottom"></div>
         </div>
 
+        <el-alert v-if="questionTooLong || sendError"
+          :title="questionTooLong ? `问题最多 ${MAX_QUESTION} 个字符（当前 ${questionLength} 个），请删减后发送` : sendError"
+          type="warning" show-icon :closable="false" />
         <form class="chat-composer" @submit.prevent="send">
           <el-input
             v-model="question"
             type="textarea"
             :autosize="{ minRows: 2, maxRows: 5 }"
-            maxlength="3000"
+            :disabled="sending"
             placeholder="输入故障码或现象…"
             aria-label="维修问题"
             @keydown.enter.exact.prevent="send"
@@ -467,9 +542,9 @@ async function escalate() {
             native-type="submit"
             :icon="Position"
             :loading="sending"
-            :disabled="!store.devices.length || sending || loading || pending || !question.trim()"
-            aria-label="发送问题"
-          >发送</el-button>
+            :disabled="!store.devices.length || sending || loading || (pending && !matchingRetry) || !question.trim() || questionTooLong"
+            :aria-label="sendError && matchingRetry ? '重试问题' : '发送问题'"
+          >{{ sendError && matchingRetry ? '重试' : '发送' }}</el-button>
         </form>
       </el-card>
     </div>

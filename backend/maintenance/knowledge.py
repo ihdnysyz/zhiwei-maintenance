@@ -841,7 +841,7 @@ def named_fault_matches(db, org, device, question, preview_source=None):
     return list(matches.values())
 
 
-def retrieve(db, org, device, query, limit=6, *, signals=(), details=(), preview_source=None, trace=None, category=None, ai=None):
+def retrieve(db, org, device, query, limit=6, *, signals=(), details=(), preview_source=None, trace=None, category=None, ai=None, exact_faults=None):
     set_org(db, org)
     if trace is not None:
         trace.update(retrievalPoolSize=0, rankedChunks=[])
@@ -861,7 +861,7 @@ def retrieve(db, org, device, query, limit=6, *, signals=(), details=(), preview
         if not ids:
             return [], False
     tokens = terms(query)
-    faults = {code_key(code) for code in fault_codes(query, device)}
+    faults = exact_faults if exact_faults is not None else {code_key(code) for code in fault_codes(query, device)}
     parameter_numbers = non_fault_numbers(query) if not faults and not signals else set()
     matched_faults = set()
     groups = defaultdict(list)

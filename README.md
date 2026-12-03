@@ -49,12 +49,14 @@ API_PROXY=http://127.0.0.1:8421 npm --prefix frontend run dev -- --port 5173
 
 访问 [http://127.0.0.1:5173/](http://127.0.0.1:5173/) 使用 `admin` / `admin` 登录。
 
+SQLite 冷启动时 API 与后台 Worker 共用迁移锁；请保持数据库所在目录可写。删除账号时会作废其登录并保留审计，账号名不可重新分配给其他人。
+
 ## 模型与 RAG 配置
 
-大模型与向量参数无需写在 `.env` 中，登录主管理员账号后进入 **「系统管理 → 模型与 RAG」** 即可在线配置并测试连接：
+大模型与向量参数无需写在 `.env` 中，登录主管理员账号后进入 **「系统管理 → 模型与 RAG」** 即可在线配置。保存后点击「测试已保存配置」验证连接：
 
 - **对话模型**：支持 OpenAI 兼容接口（DeepSeek / OpenAI / 通义千问 / Ollama / 硅基流动等）。回答通过引用校验后分段展示。
-- **向量模型（Embedding）**：配置远程 Embedding 模型后可一键全量重建语义索引；留空时自动使用内置 256 维词项哈希向量（不是预训练语义模型）。故障码查询始终先核对当前设备适用资料中的故障码索引，不使用向量相似度代替精确报码。
+- **向量模型（Embedding）**：配置远程 Embedding 模型后可一键全量重建现有切片的向量与故障码索引，不覆盖人工校正、原引用或生效范围。切片参数只在解析新资料时使用；需重新切片的资料请作为新版本导入。未配置远程向量时自动使用内置 256 维词项哈希向量（不是预训练语义模型）。故障码查询始终先核对当前设备适用资料中的故障码索引，不使用向量相似度代替精确报码。
 - **扫描件 PDF OCR**：文字版 PDF 开箱即用；如需解析纯图片扫描件 PDF，需在本机安装 `tesseract` 及中英文语言包（`OCR_LANG=chi_sim+eng`）。
 
 ## 生产部署（PostgreSQL + pgvector）
@@ -66,12 +68,16 @@ docker compose up -d --build
 docker compose ps
 ```
 
+数据库密码会直接写入连接 URL，请使用字母、数字、下划线和连字符组成的长随机字符串。
+
+工单附件默认由 ClamAV 扫描。部署前请将可信、已更新的 ClamAV 病毒库放到 `private/clamav/`，确保容器内非 root 用户可读，并定期更新。数据库缺失或扫描服务异常时，附件上传返回 503，不会保存未扫描的文件；检出风险文件时返回 422。
+
 默认监听本机 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)。挂载 HTTPS 反向代理时，请将 `.env` 中的 `SECURE_COOKIE` 设为 `true`。
 
 ## 运维与校验
 
 - 接口文档：`/api/v1/docs`（契约见 [backend/openapi.json](backend/openapi.json)），健康检查：`/api/v1/health`。
-- 备份与恢复（需设置 `PYTHONPATH=backend`）：
+- 备份与恢复（需设置 `PYTHONPATH=backend`；PostgreSQL 还需在执行机安装与服务端主版本匹配的 `pg_dump`、`pg_restore` 和 `psql`，使用授权运维账号并指定独立空库恢复）：
 
 ```bash
 python -m maintenance.ops backup <快照路径>

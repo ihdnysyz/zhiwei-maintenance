@@ -134,10 +134,19 @@ def account_view(row):
     return {**row.view("password"), "primary": is_primary_admin(row)}
 
 
+def previously_deleted_accounts(db, org, usernames):
+    # Older builds physically removed accounts, but historical ownership uses
+    # usernames. Reuse would silently transfer the old account's work.
+    target = Record.data["target"].as_string()
+    return set(db.scalars(records(org, "audit").with_only_columns(target).where(
+        Record.data["action"].as_string() == "删除账号", target.in_(usernames))))
+
+
 @router.get("/accounts")
 def accounts(user=Depends(actor), db=Depends(get_db, scope="function")):
     require_perm(user, Perm.ACCOUNT_MANAGE)
-    return [account_view(row) for row in db.scalars(records(user.org, "user").order_by(Record.key))]
+    return [account_view(row) for row in db.scalars(
+        records(user.org, "user").where(Record.status != "deleted").order_by(Record.key))]
 
 
 def account_values(body: Account):
@@ -153,6 +162,8 @@ def account_values(body: Account):
 def upsert_account(body: Account, request: Request, user=Depends(actor), db=Depends(get_db, scope="function")):
     require_perm(user, Perm.ACCOUNT_MANAGE)
     row = find(db, user.org, "user", key=body.username, lock=True)
+    if (row and row.status == "deleted") or (not row and previously_deleted_accounts(db, user.org, {body.username})):
+        fail(409, "ACCOUNT_RETIRED", "该账号名曾停用归档，不能重新分配，请使用其他账号名")
     if row and is_primary_admin(row):
         if not is_primary_admin(user):
             fail(403, "PRIMARY_ADMIN_PROTECTED", "仅主管理员可修改主管理员账号")
@@ -177,6 +188,8 @@ def upsert_account(body: Account, request: Request, user=Depends(actor), db=Depe
 def delete_account(username: str, request: Request, user=Depends(actor), db=Depends(get_db, scope="function")):
     require_perm(user, Perm.ACCOUNT_MANAGE)
     row = need(find(db, user.org, "user", key=username, lock=True), "账号不存在")
+    if row.status == "deleted":
+        return Response(status_code=204)
     if is_primary_admin(row):
         fail(403, "PRIMARY_ADMIN_PROTECTED", "主管理员账号不可删除")
     if row.key == user.key:
@@ -185,7 +198,7 @@ def delete_account(username: str, request: Request, user=Depends(actor), db=Depe
         fail(403, "PRIMARY_ADMIN_REQUIRED", "仅主管理员可删除其他平台管理员")
     db.execute(delete(Record).where(Record.org == user.org, Record.kind == "auth", Record.owner == row.key))
     audit(db, user.org, user, "删除账号", row.key, request.state.request_id)
-    db.delete(row)
+    row.change("deleted", password=None, models=[])
     return Response(status_code=204)
 
 
@@ -198,10 +211,12 @@ def create_accounts(body: AccountBatch, request: Request, user=Depends(actor),
         if item.username in usernames:
             fail(409, "DUPLICATE_ACCOUNT", f"本批次内账号 {item.username} 重复，请修改后重试")
         usernames.add(item.username)
-    existing = db.scalar(select(Record.key).where(
-        Record.org == user.org, Record.kind == "user", Record.key.in_(usernames)).order_by(Record.key).limit(1))
+    existing = list(db.execute(records(user.org, "user").with_only_columns(Record.key, Record.status)
+                               .where(Record.key.in_(usernames)).order_by(Record.key)))
+    if any(status == "deleted" for _, status in existing) or previously_deleted_accounts(db, user.org, usernames):
+        fail(409, "ACCOUNT_RETIRED", "批次包含曾停用归档的账号名，请修改后重试")
     if existing:
-        fail(409, "ACCOUNT_EXISTS", f"账号 {existing} 已存在，请修改后重试")
+        fail(409, "ACCOUNT_EXISTS", f"账号 {existing[0][0]} 已存在，请修改后重试")
     for item in sorted(body.accounts, key=lambda account: account.username):
         row = add(db, user.org, "user", key=item.username, **account_values(item))
         audit(db, user.org, user, "批量创建账号", row.id, request.state.request_id)
@@ -350,7 +365,7 @@ def operations(user=Depends(actor), db=Depends(get_db, scope="function")):
     for event in audit_events(db, user.org, [row.id for row in submissions]):
         submission_history.setdefault(event["target"], []).append(event)
     alerts = []
-    for kind in ("turn", "parse", "submit", "check"):
+    for kind in ("turn", "parse", "reindex", "submit", "check"):
         recent = [job for job in jobs if job.kind == kind and job.state in {"done", "failed"}][:5]
         if len(recent) == 5 and all(job.error for job in recent):
             alerts.append({"kind": kind, "message": "连续 5 个后台任务失败或降级"})

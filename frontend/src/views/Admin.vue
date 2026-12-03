@@ -27,6 +27,7 @@ const aiForm = ref({
   topK: 6,
   maxReactSteps: 5,
 })
+let savedAiPayload = ''
 const batchLimit = 50
 const bulkScope = ref({ role: 'tech' as Role, models: '', active: true })
 const bulkRows = ref<{ id: number; username: string; name: string; password: string }[]>([])
@@ -36,7 +37,7 @@ const error = ref('')
 const working = ref(false)
 
 const captions: Record<string, string> = { model: '对话大模型', embedding: '向量 Embedding', identity: '企业身份', registry: '设备台账', workorder: '正式工单回写' }
-const jobLabels: Record<string, string> = { parse: 'RAG 切片与向量化', turn: '智能诊断问答', submit: '工单回写', check: '回写查询' }
+const jobLabels: Record<string, string> = { parse: '资料解析与索引', reindex: '向量索引重建', turn: '智能诊断问答', submit: '工单回写', check: '回写查询' }
 
 const presets = [
   { label: 'DeepSeek', chatUrl: 'https://api.deepseek.com/v1', chatModel: 'deepseek-chat', embeddingUrl: '', embeddingModel: '' },
@@ -70,6 +71,7 @@ async function load() {
       chatApiKey: '',
       embeddingApiKey: '',
     }
+    savedAiPayload = JSON.stringify(aiPayload())
   } catch (e) { notice(errorMessage(e), true) }
 }
 
@@ -180,28 +182,31 @@ function saveBulkAccounts() {
     notice('已创建 ' + result.count + ' 个账号')
   })
 }
+function aiPayload() {
+  return {
+    enabled: aiForm.value.enabled,
+    chatUrl: aiForm.value.chatUrl,
+    chatApiKey: aiForm.value.chatApiKey || undefined,
+    chatModel: aiForm.value.chatModel,
+    embeddingUrl: aiForm.value.embeddingUrl,
+    embeddingApiKey: aiForm.value.embeddingApiKey || undefined,
+    embeddingModel: aiForm.value.embeddingModel,
+    chunkSize: aiForm.value.chunkSize,
+    chunkOverlap: aiForm.value.chunkOverlap,
+    topK: aiForm.value.topK,
+    maxReactSteps: aiForm.value.maxReactSteps,
+  }
+}
 function saveAISettings() {
   return operation(async () => {
-    await api('/settings/ai', 'PUT', {
-      enabled: aiForm.value.enabled,
-      chatUrl: aiForm.value.chatUrl,
-      chatApiKey: aiForm.value.chatApiKey || undefined,
-      chatModel: aiForm.value.chatModel,
-      embeddingUrl: aiForm.value.embeddingUrl,
-      embeddingApiKey: aiForm.value.embeddingApiKey || undefined,
-      embeddingModel: aiForm.value.embeddingModel,
-      chunkSize: aiForm.value.chunkSize,
-      chunkOverlap: aiForm.value.chunkOverlap,
-      topK: aiForm.value.topK,
-      maxReactSteps: aiForm.value.maxReactSteps,
-    })
+    await api('/settings/ai', 'PUT', aiPayload())
     notice('模型与 RAG 配置已保存')
   })
 }
 function reindexAll() {
   return operation(async () => {
     const res = await api<{ queued: number }>('/sources/reindex-all', 'POST')
-    notice(`已提交 ${res.queued} 份资料重新切片与向量化`)
+    notice(`已提交 ${res.queued} 份资料重建向量索引`)
   })
 }
 function syncDevices() {
@@ -211,6 +216,10 @@ function syncDevices() {
   })
 }
 function testModelConnection() {
+  if (!savedAiPayload || JSON.stringify(aiPayload()) !== savedAiPayload) {
+    notice('配置尚未保存。请先保存，再测试连接', true)
+    return
+  }
   return operation(async () => {
     const result = await api<{ status: string; model: string; embeddingModel?: string; embeddingDim?: number }>('/integrations/model/test', 'POST')
     const models = [result.model, result.embeddingModel && `${result.embeddingModel}（${result.embeddingDim} 维）`].filter(Boolean)
@@ -254,7 +263,7 @@ function reconcile(row: Row, actionName: string) {
         </div>
         <div v-if="tab === 'ai'" class="row-gap">
           <el-button :icon="Refresh" :loading="working" @click="reindexAll">全量重建向量</el-button>
-          <el-button :icon="Connection" :loading="working" @click="testModelConnection">测试连接</el-button>
+          <el-button :icon="Connection" :loading="working" @click="testModelConnection">测试已保存配置</el-button>
           <el-button type="primary" :loading="working" @click="saveAISettings">保存配置</el-button>
         </div>
       </div>
@@ -299,7 +308,7 @@ function reconcile(row: Row, actionName: string) {
             <el-table-column label="操作" width="90" align="right">
               <template #default="{ row }">
                 <div @click.stop>
-                  <el-popconfirm v-if="canDeleteAccount(row)" :title="`确定删除账号 ${row.key}？`" @confirm="removeAccount(row.key)">
+                  <el-popconfirm v-if="canDeleteAccount(row)" :title="`确定删除并停用账号 ${row.key}？历史操作会保留，账号名不可重新分配。`" @confirm="removeAccount(row.key)">
                     <template #reference>
                       <el-button text type="danger" size="small" :icon="Delete" aria-label="删除账号" />
                     </template>

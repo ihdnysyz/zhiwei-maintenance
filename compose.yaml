@@ -5,6 +5,7 @@ x-service: &service
     - ./private/clamav:/var/lib/clamav:ro
   environment:
     DATABASE_URL: postgresql+psycopg://maintenance_app:${APP_DB_PASSWORD:?Set APP_DB_PASSWORD}@db:5432/maintenance
+    CLAMAV_COMMAND: clamscan
     API_INIT: "false"
     WORKER_INIT: "false"
     SECURE_COOKIE: ${SECURE_COOKIE:-false}
@@ -45,7 +46,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://maintenance_owner:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/maintenance
       ADMIN_ORG: ${ADMIN_ORG:-pilot}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD to at least 12 characters}
     command: ["python", "-c", "from maintenance.db import init_db; init_db()"]
     depends_on:
       db:

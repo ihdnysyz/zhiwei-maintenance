@@ -161,7 +161,7 @@ async function reindexAll() {
   try {
     const res = await api<{ queued: number }>('/sources/reindex-all', 'POST')
     await fetchData()
-    notice(`已提交 ${res.queued} 份资料重建切片与向量`)
+    notice(`已提交 ${res.queued} 份资料重建向量索引`)
   } catch (error) { notice(errorMessage(error), true) }
   finally { working.value = false }
 }
@@ -172,7 +172,7 @@ async function reindexAll() {
     <div class="page-heading">
       <h1>知识库</h1>
       <div v-if="manager" class="row-gap">
-        <el-button :icon="Refresh" :loading="working" @click="reindexAll">重建向量</el-button>
+        <el-button :icon="Refresh" :loading="working" @click="reindexAll">重建向量索引</el-button>
         <el-button :icon="Tickets" @click="showBatches = !showBatches">{{ showBatches ? '返回资料' : '导入记录' }}</el-button>
         <el-button type="primary" :icon="Plus" @click="openUpload = true; errorText = ''">批量导入</el-button>
       </div>

@@ -145,20 +145,24 @@ def send_stream(session_id: str, body: Message, request: Request, user=Depends(a
     session = active_session(db, user, session_id, lock=True)
     device = device_for(db, user, session.data["deviceId"])
     existing_turns = session_turns(db, user.org, session)
-    for previous in existing_turns:
-        if previous.data["clientMessageId"] == body.clientMessageId:
-            if previous.data["text"] != body.text:
-                fail(409, "IDEMPOTENCY_CONFLICT", "消息编号已经用于其他内容")
-            cached = turn_view(db, user, previous, session)
-            return StreamingResponse(iter([_sse("done", {"turn": cached})]), media_type="text/event-stream")
-        if previous.status in {"queued", "streaming"}:
-            fail(409, "TURN_PENDING", "请等待当前问题完成")
-
-    position = session.data["sequence"] + 1
-    session.change(title=body.text[:40] if position == 1 else session.data["title"], sequence=position)
-    turn = add(db, user.org, "turn", key=f"{session.id}:{position:08}", owner=session.id, status="streaming",
-               text=body.text, clientMessageId=body.clientMessageId, sequence=position)
-    audit(db, user.org, user, "提交问答", turn.id, request.state.request_id)
+    turn = next((row for row in existing_turns if row.data["clientMessageId"] == body.clientMessageId), None)
+    if turn and turn.data["text"] != body.text:
+        fail(409, "IDEMPOTENCY_CONFLICT", "消息编号已经用于其他内容")
+    if turn and turn.status == "done" and turn.data.get("decision") != "error":
+        cached = turn_view(db, user, turn, session)
+        return StreamingResponse(iter([_sse("done", {"turn": cached})]), media_type="text/event-stream")
+    if any(row.status in {"queued", "streaming"} for row in existing_turns):
+        fail(409, "TURN_PENDING", "此会话正在处理问题，请稍后重试")
+    if turn:
+        position = turn.data["sequence"]
+        turn.change("streaming", decision="", referenceIds=[], reactSteps=[], answer="")
+        audit(db, user.org, user, "重试问答", turn.id, request.state.request_id)
+    else:
+        position = session.data["sequence"] + 1
+        session.change(title=body.text[:40] if position == 1 else session.data["title"], sequence=position)
+        turn = add(db, user.org, "turn", key=f"{session.id}:{position:08}", owner=session.id, status="streaming",
+                   text=body.text, clientMessageId=body.clientMessageId, sequence=position)
+        audit(db, user.org, user, "提交问答", turn.id, request.state.request_id)
     db.commit()
 
     org, user_key, turn_id, sid, question = user.org, user.key, turn.id, session.id, body.text
@@ -481,7 +485,8 @@ def multiple_fault_answer(manuals, device, requested, wants_procedure):
         procedure = procedure_excerpt(manuals, device, {code})
         entry = procedure or fault_definition(manuals, device, {code})
         if not entry:
-            return None
+            sections.append(f"故障码 {code}：当前设备的已生效手册中未找到可核实的条目。")
+            continue
         citation, body = entry
         if citation["id"] not in references:
             references.append(citation["id"])
@@ -751,8 +756,27 @@ def answer_question(db, org, user, device, text, *, prior=(), sequence=1, previe
                     details = tuple(dict.fromkeys((*symptom_details(earlier_text), *details)))
                     break
     category = primary if primary != "manual" else None
-    candidates, ambiguous = retrieve(db, org, device, query, limit=ai["topK"] if ai else 6, signals=signals, details=details,
-                                     preview_source=preview_source, trace=trace, category=category, ai=ai)
+    top_k = ai["topK"] if ai else 6
+    per_code = (primary == "manual" and len(requested) > 1 and not safety_question
+                and (wants_procedure or bool(_FAULT_LOOKUP.search(text))))
+    if per_code and len(requested) > 8:
+        return dict(decision="clarify", referenceIds=[], contextStart=context_start,
+                    answer="一次最多核对 8 个故障码，请分组提问。")
+    if per_code:
+        collected = {}
+        ambiguous = False
+        for code in sorted(requested):
+            hits, ambiguous = retrieve(db, org, device, query, limit=max(2, top_k), preview_source=preview_source,
+                                       category="manual", ai=ai, exact_faults={code})
+            if ambiguous:
+                break
+            collected.update((item["id"], item) for item in hits)
+        candidates = list(collected.values()) if not ambiguous else []
+        if trace is not None:
+            trace.update(rankedChunks=[dict(id=item["id"]) for item in candidates])
+    else:
+        candidates, ambiguous = retrieve(db, org, device, query, limit=top_k, signals=signals, details=details,
+                                         preview_source=preview_source, trace=trace, category=category, ai=ai)
     observation = next((item.get("matchedObservation") for item in candidates if item.get("matchedObservation")), "")
     if (primary == "manual" and requested and not wants_procedure and not safety_question
             and candidates and all(item["category"] != "manual" for item in candidates)):
@@ -791,6 +815,10 @@ def answer_question(db, org, user, device, text, *, prior=(), sequence=1, previe
     elif len(text) < 6 and not (signals and candidates) and not requested and not context:
         data["answer"] = "请描述面板上的故障码、异常现象，以及异常发生时的运行状态。"
     elif not candidates:
+        if per_code and preview_source is None:
+            missing, _ = multiple_fault_answer([], device, requested, wants_procedure)
+            data.update(decision="no_evidence", answer="\n\n".join(missing))
+            return data
         answer = ("当前没有找到适用的维修步骤。请核对设备型号、完整故障码和发生条件，或转交班组专家。"
                   if wants_procedure else "当前设备范围内没有匹配的已发布资料。可以补充故障码和发生条件，或转交班组专家。")
         if len(requested) == 1 and len(current_codes) == 1:
@@ -854,13 +882,11 @@ def answer_question(db, org, user, device, text, *, prior=(), sequence=1, previe
                     citation, value = fact
                     data.update(decision="answer", referenceIds=[citation["id"]], answer=f"{value} [1]\n\n{condition}")
                     return data
-            if primary == "manual" and len(requested) > 1 and (wants_procedure or direct_fault_lookup):
-                combined = multiple_fault_answer(matched, device, requested, wants_procedure)
-                if combined:
-                    sections, references = combined
-                    data.update(decision="answer", referenceIds=references,
-                                answer="\n\n".join([*sections, "请分别核对各故障的适用条件。", condition]))
-                    return data
+            if per_code:
+                sections, references = multiple_fault_answer(matched, device, requested, wants_procedure)
+                data.update(decision="answer" if references else "no_evidence", referenceIds=references,
+                            answer="\n\n".join([*sections, "请分别核对各故障的适用条件。", condition]))
+                return data
             partial = wants_procedure and not excerpt
             limits = "当前手册片段不足以确认完整维修步骤。需要进一步处置时，请转交班组专家核实。"
             if primary != "manual":

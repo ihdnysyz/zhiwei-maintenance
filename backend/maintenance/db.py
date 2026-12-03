@@ -1,5 +1,7 @@
 import hashlib
 import secrets
+import sqlite3
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -228,7 +230,30 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+@contextmanager
+def sqlite_init_lock():
+    # The worker and API can start together. A separate SQLite file serializes
+    # migrations and seed data across processes without locking their main DB connection.
+    database = engine.url.database
+    if engine.dialect.name != "sqlite" or not database or database == ":memory:":
+        yield
+        return
+    with closing(sqlite3.connect(str(Path(database).resolve()) + ".init-lock", timeout=120)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            lock.rollback()
+
+
 def init_db():
+    if cfg.admin_password and len(cfg.admin_password) < 12:
+        raise ValueError("ADMIN_PASSWORD must contain at least 12 characters")
+    with sqlite_init_lock():
+        migrate_and_seed()
+
+
+def migrate_and_seed():
     from alembic import command
     from alembic.config import Config
 
@@ -237,8 +262,6 @@ def init_db():
     config.set_main_option("script_location", path.joinpath("migrations").as_posix().replace("%", "%%"))
     command.upgrade(config, "head")
     with DB.begin() as db:
-        if cfg.admin_password and len(cfg.admin_password) < 12:
-            raise ValueError("ADMIN_PASSWORD must contain at least 12 characters")
         admin_secret = cfg.admin_password or "admin"
         if not find(db, cfg.admin_org, "user", key="admin"):
             add(db, cfg.admin_org, "user", key="admin", status="active", name="主管理员",

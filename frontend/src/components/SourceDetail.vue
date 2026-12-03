@@ -54,9 +54,10 @@ async function load() {
     const row = await api<Row>('/sources/' + props.sourceId + '?' + new URLSearchParams({ deviceId: props.deviceId || '' }))
     if (!active) return
     const finishedParsing = detail.value?.status === 'queued' && row.status !== 'queued'
+    const finishedReindex = detail.value?.reindexState === 'queued' && row.reindexState !== 'queued'
     detail.value = { ...row, viewDeviceId: props.deviceId || '' }
-    if (finishedParsing) emit('updated')
-    if (row.status === 'queued') timer = window.setTimeout(load, 1500)
+    if (finishedParsing || finishedReindex) emit('updated')
+    if (row.status === 'queued' || row.reindexState === 'queued') timer = window.setTimeout(load, 1500)
   } catch (error) { if (active) errorText.value = errorMessage(error) }
 }
 onMounted(load)
@@ -70,7 +71,7 @@ async function reindex() {
     await api('/sources/' + props.sourceId + '/reindex', 'POST')
     await load()
     emit('updated')
-    notice('已加入重新切片与向量化队列')
+    notice('已加入向量索引重建队列，现有资料和引用仍可使用')
   } catch (error) { errorText.value = errorMessage(error) }
   finally { working.value = false }
 }
@@ -153,12 +154,14 @@ async function action(name: string) {
         <el-descriptions-item label="切片策略">{{ detail.chunkSize ? `${detail.chunkSize} 字 / 重叠 ${detail.chunkOverlap ?? 0}` : '默认' }}</el-descriptions-item>
       </el-descriptions>
 
+      <el-alert v-if="(manager || expert) && detail.reindexError" :title="detail.reindexError" type="warning" show-icon :closable="false" />
+      <el-alert v-else-if="(manager || expert) && detail.reindexState === 'queued'" title="正在重建向量索引，现有正文、引用和生效状态不变" type="info" show-icon :closable="false" />
       <el-alert v-if="detail.error" :title="detail.error" type="error" show-icon :closable="false" />
       <p v-if="detail.note" class="muted">审核意见：{{ detail.note }}</p>
       <p v-if="detail.externalModelApproved" class="muted">已授权回答模型：{{ detail.modelApprovalHost }}</p>
 
       <div class="row-gap">
-        <el-button v-if="manager" :icon="Refresh" :loading="working" :disabled="detail.status === 'queued'" @click="reindex">重新切片与向量化</el-button>
+        <el-button v-if="manager" :icon="Refresh" :loading="working" :disabled="!detail.indexReady || detail.reindexState === 'queued'" @click="reindex">重建向量索引</el-button>
         <el-button v-if="detail.filename && (manager || expert || detail.chunks?.length)" tag="a" :href="'/api/v1/sources/' + detail.id + '/file' + (manager || expert ? '' : '?deviceId=' + detail.viewDeviceId + '&chunkId=' + detail.chunks[0].id)" target="_blank" rel="noopener" :icon="Download">{{ detail.filename }}</el-button>
         <el-button v-if="detail.referenceUrl" tag="a" :href="detail.referenceUrl" target="_blank" rel="noopener noreferrer" :icon="LinkIcon">查看发布来源</el-button>
         <el-button v-if="!manager && !expert && detail.active && detail.viewDeviceId" type="primary" plain @click="router.push({ path: '/ask', query: { device: detail.viewDeviceId } })">按此设备提问</el-button>
@@ -226,7 +229,8 @@ async function action(name: string) {
       </el-card>
 
       <el-card v-if="expert && detail.status === 'review'" shadow="never">
-        <div class="stack">
+        <el-alert v-if="!detail.canReview" title="此资料需由未提交、未校核的独立审核人处理" type="info" show-icon :closable="false" />
+        <div v-else class="stack">
           <el-input v-model="actionNote" type="textarea" :rows="3" maxlength="1500" placeholder="审核意见" />
           <el-checkbox v-if="detail.modelApprovalHost" v-model="allowExternalModel">允许发送给回答模型（{{ detail.modelApprovalHost }}）</el-checkbox>
           <div class="row-gap">

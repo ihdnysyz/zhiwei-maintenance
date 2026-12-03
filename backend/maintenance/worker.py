@@ -1,13 +1,15 @@
 import logging
 import os
 import time
+from datetime import datetime, timezone
 
 import httpx
 from sqlalchemy import delete, or_, select, text
+from sqlalchemy.orm import defer
 
 from .common import permitted_device
 from .conversations import answer_turn, finish_answer, redact
-from .db import DB, Chunk, FaultIndex, Job, add, audit, cfg, find, init_db, set_org, timestamp, uid
+from .db import DB, Chunk, FaultIndex, Job, Scope, add, audit, cfg, find, init_db, set_org, timestamp, uid
 from .knowledge import fault_index_entries, parse_file
 from .library import apply_publication_scope
 from .model_config import get_ai_settings
@@ -32,7 +34,7 @@ def claim():
         if job:
             job.state = "running"
             job.lease = uid()
-            job.leased_until = instant + (3600 if job.kind == "parse" else 180)
+            job.leased_until = instant + (3600 if job.kind in {"parse", "reindex"} else 180)
             job.attempts += 1
         return job
 
@@ -109,30 +111,122 @@ def finish_external(db, job, result):
         audit(db, job.org, "worker", labels[row.status], row.id, job.id)
 
 
+def existing_chunks(db, row):
+    set_org(db, row.org)
+    return list(db.scalars(select(Chunk).where(Chunk.org == row.org, Chunk.source == row.id)
+                           .options(defer(Chunk.embedding)).order_by(Chunk.id)))
+
+
+def chunk_contents(chunks):
+    return [(chunk.id, chunk.position, chunk.body, chunk.ocr) for chunk in chunks]
+
+
+def index_settings(settings):
+    return tuple(settings.get(key) for key in
+                 ("enabled", "chatUrl", "chatApiKey", "embeddingUrl", "embeddingApiKey", "embeddingModel"))
+
+
+def reindex_result(settings, chunks):
+    snapshot = chunk_contents(chunks)
+    if not snapshot:
+        raise ValueError("没有可重建的已校核切片")
+    vectors, model, dims, degraded = embed_documents(settings, [redact(item[2]) for item in snapshot])
+    if len(vectors) != len(snapshot):
+        raise ValueError("向量数量与切片数量不匹配")
+    return snapshot, vectors, model, dims, degraded, index_settings(settings)
+
+
+def read_reindex(job):
+    with DB() as db:
+        row = find(db, job.org, "source", id=job.target)
+        if not row or row.data.get("reindexState") != "queued":
+            return None
+        settings = get_ai_settings(db, job.org)
+        chunks = existing_chunks(db, row)
+    return reindex_result(settings, chunks)
+
+
+def legacy_parse_status(db, row):
+    # An older release queued reindex as parse and lost the display status.
+    # Recover from the saved publication history, never create or edit a scope.
+    # A block for a narrower batch does not withdraw the source itself.
+    scope = db.scalar(select(Scope).where(
+        Scope.org == row.org, Scope.source == row.id, Scope.batch == row.data.get("batch", ""),
+        Scope.start <= datetime.now(timezone.utc),
+    ).order_by(Scope.start.desc(), Scope.id.desc()).limit(1))
+    if scope:
+        return "published" if scope.status == "bind" else "withdrawn"
+    if row.data.get("reviewer") and row.data.get("approvedDigest") == row.data.get("digest"):
+        return "approved"
+    return "review" if row.data.get("workorderLocator") else "calibration"
+
+
+def finish_reindex(db, current, row, result, *, legacy=False):
+    if not row or result is None or (not legacy and row.data.get("reindexState") != "queued"):
+        return
+    snapshot, vectors, model, dims, degraded, settings_key = result
+    chunks = existing_chunks(db, row)
+    if chunk_contents(chunks) != snapshot or index_settings(get_ai_settings(db, row.org)) != settings_key:
+        if current.attempts < 3:
+            current.state = "pending"
+            current.available = timestamp()
+            current.error = ""
+            return
+        current.state = "failed"
+        current.error = "资料或向量配置在重建时持续变化，已保留原索引，请重试"
+        if legacy:
+            row.change(legacy_parse_status(db, row), indexReady=bool(chunks), ragStage="indexed", error="",
+                       reindexState="failed", reindexError=current.error)
+        else:
+            row.change(reindexState="failed", reindexError=current.error)
+        return
+    db.execute(delete(FaultIndex).where(FaultIndex.org == row.org, FaultIndex.source == row.id))
+    codes = []
+    for chunk, vector in zip(chunks, vectors):
+        chunk.embedding = vector
+        chunk.embedding_model = model if vector is not None else ""
+        codes.extend(fault_index_entries(row.org, row.id, chunk.id, chunk.position, chunk.body))
+    if codes:
+        db.execute(FaultIndex.__table__.insert(), codes)
+    fields = dict(embeddingModel=model, embeddingDim=dims, embeddedCount=sum(v is not None for v in vectors),
+                  keywordOnly=degraded, reindexState="done", reindexError="")
+    if legacy:
+        fields.update(indexReady=True, ragStage="indexed", error="")
+    row.change(legacy_parse_status(db, row) if legacy else None, **fields)
+    current.error = "远程向量不可用，已保留正文并回退至本地向量" if degraded else ""
+    audit(db, row.org, "worker", "向量索引重建完成（保留资料正文与生效状态）", row.id, current.id)
+
+
 def parse_source(job):
     with DB() as db:
         row = find(db, job.org, "source", id=job.target)
         if not row:
             raise ValueError("资料记录不存在")
         settings = get_ai_settings(db, job.org)
-        category = row.data["category"]
-        blocks = parse_file(row.data["filename"], row.blob, category)
-        document = list(chunk_blocks(
-            blocks, category,
-            chunk_size=settings["chunkSize"], chunk_overlap=settings["chunkOverlap"],
-        ))
+        chunks = existing_chunks(db, row)
+        if not chunks:
+            category = row.data["category"]
+            blocks = parse_file(row.data["filename"], row.blob, category)
+            document = list(chunk_blocks(
+                blocks, category,
+                chunk_size=settings["chunkSize"], chunk_overlap=settings["chunkOverlap"],
+            ))
+    if chunks:
+        return None, reindex_result(settings, chunks)
     if not document:
         raise ValueError("没有可校核的文字")
     vectors, emb_model, emb_dim, degraded = embed_documents(
         settings, [redact(item[1]) for item in document],
     )
-    return document, vectors, emb_model, emb_dim, degraded, settings["chunkSize"], settings["chunkOverlap"]
+    return (document, vectors, emb_model, emb_dim, degraded, settings["chunkSize"], settings["chunkOverlap"]), None
 
 
 def run(job):
     try:
         if job.kind == "parse":
-            result = parse_source(job)
+            result, legacy = parse_source(job)
+        elif job.kind == "reindex":
+            result = read_reindex(job)
         elif job.kind in {"submit", "check"}:
             result = external_result(job)
         elif job.kind == "turn":
@@ -148,9 +242,15 @@ def run(job):
             current = db.get(Job, job.id, with_for_update=True)
             if not current or current.lease != job.lease:
                 return
-            if job.kind == "parse":
+            current.state = "done"
+            if job.kind == "reindex":
                 row = find(db, job.org, "source", id=job.target, lock=True)
-                if row and row.status == "queued":
+                finish_reindex(db, current, row, result)
+            elif job.kind == "parse":
+                row = find(db, job.org, "source", id=job.target, lock=True)
+                if row and row.status == "queued" and legacy is not None:
+                    finish_reindex(db, current, row, legacy, legacy=True)
+                elif row and row.status == "queued":
                     set_org(db, job.org)
                     document, vectors, emb_model, emb_dim, degraded, chunk_size, chunk_overlap = result
                     db.execute(delete(FaultIndex).where(FaultIndex.org == job.org, FaultIndex.source == row.id))
@@ -175,8 +275,9 @@ def run(job):
                     )
                     if row.data.get("publishOnParse") and not case_review:
                         row.change(approvedDigest=row.data["digest"], **fields)
-                        apply_publication_scope(db, row, until_scheduled=True)
-                        label = f"RAG 索引完成（{len(document)} 切片 · {emb_model}），已自动生效"
+                        published = apply_publication_scope(db, row, until_scheduled=True)
+                        label = (f"RAG 索引完成（{len(document)} 切片 · {emb_model}），已自动生效" if published
+                                 else "RAG 索引完成；保留已生效的新版本，未自动发布旧版")
                     else:
                         row.change("review" if case_review else "calibration", **fields)
                         label = "案例校验完成，已送独立审核" if case_review else f"RAG 索引完成（{len(document)} 切片），等待校核"
@@ -189,7 +290,6 @@ def run(job):
                     current.error = "模型生成降级，已返回增强检索结果" if result.get("modelDegraded") else ""
             else:
                 finish_external(db, job, result)
-            current.state = "done"
     except Exception as exc:
         log.warning("job %s (%s): %s", job.id, job.kind, type(exc).__name__)
         with DB.begin() as db:
@@ -200,10 +300,16 @@ def run(job):
             display = str(exc)[:250] if isinstance(exc, ValueError) else "后台处理失败，请核对文件及服务状态"
             current.error = display
             current.state = "failed"
-            if job.kind == "parse":
+            if job.kind in {"parse", "reindex"}:
                 row = find(db, job.org, "source", id=job.target, lock=True)
-                if row:
-                    row.change("failed", ragStage="failed", error=display)
+                if row and job.kind == "reindex" and row.data.get("reindexState") == "queued":
+                    row.change(reindexState="failed", reindexError=display)
+                elif row and job.kind == "parse" and row.status == "queued":
+                    if existing_chunks(db, row):
+                        row.change(legacy_parse_status(db, row), indexReady=True, ragStage="indexed", error="",
+                                   reindexState="failed", reindexError=display)
+                    else:
+                        row.change("failed", ragStage="failed", error=display)
             elif job.kind == "turn":
                 row = find(db, job.org, "turn", id=job.target, lock=True)
                 if row and row.status == "queued":
