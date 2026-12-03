@@ -3,6 +3,7 @@ import json
 import os
 import ssl
 import sys
+from urllib.parse import urlsplit
 from math import isfinite
 
 import httpx
@@ -67,6 +68,11 @@ def get_ai_settings(db, org: str) -> dict:
     if base["chunkOverlap"] >= base["chunkSize"]:
         base["chunkOverlap"] = max(0, base["chunkSize"] // 4)
     return base
+
+
+def stored_ai_settings(db, org: str) -> dict | None:
+    # Keep legacy .env behavior for installations with no database override.
+    return get_ai_settings(db, org) if find(db, org, "settings", key=SETTINGS_KEY) else None
 
 
 def save_ai_settings(db, org: str, payload: dict) -> dict:
@@ -224,6 +230,11 @@ def chat_completion(settings: dict, messages: list[dict], *, tools: list[dict] |
         payload["tool_choice"] = "auto"
     if response_format:
         payload["response_format"] = response_format
+    if urlsplit(settings["chatUrl"]).hostname == "api.deepseek.com":
+        if not settings.get("chatApiKey"):
+            raise ValueError("DeepSeek API Key 未配置")
+        if response_format:
+            payload["thinking"] = {"type": "disabled"}
     url = _endpoint_url(settings["chatUrl"], "chat/completions")
     response = _http.post(url, headers=_headers(settings.get("chatApiKey", "")),
                           json=payload, timeout=timeout, follow_redirects=False)

@@ -2,6 +2,7 @@ import json
 import re
 from typing import Literal
 from urllib.request import getproxies
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
@@ -369,6 +370,8 @@ def test_model_connection(user=Depends(actor), db=Depends(get_db, scope="functio
     ai = get_ai_settings(db, user.org)
     if not (ai["chatUrl"] and ai["chatModel"]):
         fail(409, "MODEL_NOT_CONFIGURED", "请先填写对话模型接口地址与模型名称")
+    if urlsplit(ai["chatUrl"]).hostname == "api.deepseek.com" and not ai["chatApiKey"]:
+        fail(409, "MODEL_NOT_CONFIGURED", "请先填写 DeepSeek API Key")
     try:
         response = chat_completion(
             ai,

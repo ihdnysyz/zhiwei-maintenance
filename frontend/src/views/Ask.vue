@@ -162,6 +162,7 @@ async function send() {
     const decoder = new TextDecoder()
     let buffer = ''
     let currentEvent = ''
+    let streamComplete = false
 
     const handleBlock = (block: string) => {
       let evName = ''
@@ -223,13 +224,14 @@ async function send() {
           safeScroll()
         }
       } else if (currentEvent === 'done' && payload.turn) {
+        streamComplete = true
         const idx = session.value!.turns.findIndex((t: Row) => t.id === liveTurn.id || t.id === payload.turn.id)
         const wasCollapsed = Boolean(target._collapsedOnAnswer)
         if (idx >= 0) session.value!.turns[idx] = payload.turn
         if (!wasCollapsed) openTraces.value[payload.turn.id] = []
         safeScroll()
       } else if (currentEvent === 'error') {
-        notice(payload.message || '问答处理失败', true)
+        throw new Error(payload.message || '问答处理失败')
       }
     }
 
@@ -244,6 +246,7 @@ async function send() {
       }
     }
     if (buffer.trim()) handleBlock(buffer)
+    if (!streamComplete) throw new Error('问答连接提前中断，请重试')
     void history().catch(() => undefined)
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') return
@@ -383,7 +386,7 @@ async function escalate() {
                         <Loading v-if="turn.status === 'streaming' && !turn.answer" />
                         <Operation v-else />
                       </el-icon>
-                      <span>{{ turn.status === 'streaming' && !turn.answer ? '正在思考…' : '思考过程' }}{{ turn.reactSteps?.length ? `（${turn.reactSteps.length} 步）` : '' }}</span>
+                      <span>{{ turn.status === 'streaming' && !turn.answer ? '正在检索…' : '检索与核验' }}{{ turn.reactSteps?.length ? `（${turn.reactSteps.length} 步）` : '' }}</span>
                       <el-tag v-if="turn.engine" size="small" :type="turn.engine === 'llm_react' ? 'success' : 'info'" effect="plain">
                         {{ turn.engine === 'llm_react' ? '大模型' : '本地检索' }}
                       </el-tag>

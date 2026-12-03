@@ -6,7 +6,7 @@ import httpx
 from sqlalchemy import delete, or_, select, text
 
 from .common import permitted_device
-from .conversations import answer_turn, expert_task, redact
+from .conversations import answer_turn, finish_answer, redact
 from .db import DB, Chunk, FaultIndex, Job, add, audit, cfg, find, init_db, set_org, timestamp, uid
 from .knowledge import fault_index_entries, parse_file
 from .library import apply_publication_scope
@@ -185,10 +185,7 @@ def run(job):
                 row = find(db, job.org, "turn", id=job.target)
                 session = find(db, job.org, "session", id=row.owner, lock=True) if row else None
                 if session and session.status != "deleted" and row.status == "queued" and result:
-                    device = result.pop("_conflictDevice", None)
-                    if device:
-                        result["expertTaskId"] = expert_task(db, job.org, session, row, device, "多份手册命中同一故障码").id
-                    row.change("done", **result)
+                    finish_answer(db, job.org, session, row, result)
                     current.error = "模型生成降级，已返回增强检索结果" if result.get("modelDegraded") else ""
             else:
                 finish_external(db, job, result)

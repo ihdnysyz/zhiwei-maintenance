@@ -86,24 +86,37 @@ def model_tls_verification():
 _model_http = httpx.Client(verify=model_tls_verification())
 
 
-def model_approval_endpoint():
-    if not (cfg.model_source_review and cfg.allow_model_data and cfg.model_url and cfg.chat_model):
+def model_approval_endpoint(ai=None):
+    if not cfg.model_source_review:
         return "", ""
-    endpoint = cfg.model_url.rstrip("/")
+    if ai is None:
+        if not (cfg.allow_model_data and cfg.model_url and cfg.chat_model):
+            return "", ""
+        endpoint = cfg.model_url.rstrip("/")
+    else:
+        from .model_config import chat_ready
+        if not chat_ready(ai):
+            return "", ""
+        endpoint = ai["chatUrl"].rstrip("/")
     host = urlsplit(endpoint).hostname or ""
     return (host, digest(endpoint.encode())) if host else ("", "")
 
 
-def model_evidence(db, org, candidates, primary):
-    if not (cfg.allow_model_data and cfg.chat_model):
-        return []
+def model_evidence(db, org, candidates, primary, *, ai=None):
+    if ai is None:
+        if not (cfg.allow_model_data and cfg.chat_model):
+            return []
+    else:
+        from .model_config import chat_ready
+        if not chat_ready(ai):
+            return []
     leading = next((item for item in candidates if item["category"] == primary), None)
     if leading is None:
         return []
     if not cfg.model_source_review:
         return candidates
 
-    _, endpoint_key = model_approval_endpoint()
+    _, endpoint_key = model_approval_endpoint(ai)
     allowed = {value.strip() for value in cfg.model_demo_source_ids.split(",") if value.strip()} if cfg.model_demo_only else set()
     allowed.update(item["sourceId"] for item in candidates if item["demo"])
     pending = {item["sourceId"] for item in candidates} - allowed
@@ -828,7 +841,7 @@ def named_fault_matches(db, org, device, question, preview_source=None):
     return list(matches.values())
 
 
-def retrieve(db, org, device, query, limit=6, *, signals=(), details=(), preview_source=None, trace=None, category=None):
+def retrieve(db, org, device, query, limit=6, *, signals=(), details=(), preview_source=None, trace=None, category=None, ai=None):
     set_org(db, org)
     if trace is not None:
         trace.update(retrievalPoolSize=0, rankedChunks=[])
@@ -889,9 +902,23 @@ def retrieve(db, org, device, query, limit=6, *, signals=(), details=(), preview
                 semantic[chunk] = 1 - distance
         except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
             pass
+    if not faults:
+        from .conversations import redact
+        from .rag import _vector_scores
+        # Local feature hashing only reorders eligible text matches. It is not independent evidence.
+        # Source-level review disables remote query embedding on this answer path.
+        dense_settings = ai if ai and not cfg.model_source_review and preview_source is None else {}
+        local_rank = _vector_scores(db, org, set(ids), query, {})
+        if dense_settings and not signals and not parameter_numbers:
+            remote = _vector_scores(db, org, set(ids), redact(query), dense_settings, include_local=False)
+            for key, value in remote.items():
+                if value >= cfg.embedding_min_similarity:
+                    semantic[key] = value
+    else:
+        local_rank = {}
     candidates = []
     for (rank, manual), group in groups.items():
-        lexical = sorted(group, key=lambda entry: (-entry[1], -entry[2]))
+        lexical = sorted(group, key=lambda entry: (-entry[1], -entry[2], -local_rank.get(entry[0].id, 0.0), entry[0].id))
         vector_ids = sorted((entry[0].id for entry in group if entry[0].id in semantic
                              and semantic[entry[0].id] >= cfg.embedding_min_similarity),
                             key=semantic.get, reverse=True)

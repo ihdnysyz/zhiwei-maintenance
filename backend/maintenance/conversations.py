@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .common import actor, device_for, fail, get_db, need, own, permitted_device
 from .db import DB, Record, add, audit, cfg, enqueue, find, records
+from .model_config import chat_completion, stored_ai_settings
 from .knowledge import (SAFETY, authorized_citation, chunk_fault_codes, code_key, codes_in, fault_codes,
                         fault_sections, model_call, model_evidence, named_fault_matches, non_fault_numbers, normalize_code_text,
                         normalize_fault_tables, retrieve, suggested_device_refs, supports_symptoms,
@@ -141,8 +142,6 @@ def _sse(event: str, data: dict) -> str:
 @router.post("/sessions/{session_id}/turns/stream")
 def send_stream(session_id: str, body: Message, request: Request, user=Depends(actor),
                 db=Depends(get_db, scope="function")):
-    from .agent import run_react_agent_stream
-
     session = active_session(db, user, session_id, lock=True)
     device = device_for(db, user, session.data["deviceId"])
     existing_turns = session_turns(db, user.org, session)
@@ -162,49 +161,49 @@ def send_stream(session_id: str, body: Message, request: Request, user=Depends(a
     audit(db, user.org, user, "提交问答", turn.id, request.state.request_id)
     db.commit()
 
-    prior_snapshot = [
-        {"text": row.data.get("text", ""), "answer": row.data.get("answer", "")}
-        for row in existing_turns if row.status == "done"
-    ]
     org, user_key, turn_id, sid, question = user.org, user.key, turn.id, session.id, body.text
 
+    def fail_if_pending():
+        with DB.begin() as write_db:
+            row = find(write_db, org, "turn", id=turn_id, lock=True)
+            if row and row.status == "streaming":
+                row.change("done", decision="error", referenceIds=[], reactSteps=[],
+                           answer="问答未完成，请重试或将问题转交专家。")
+
     def event_stream():
-        yield _sse("start", {"turnId": turn_id, "sequence": position, "text": question})
-        final_result = None
+        completed = False
         try:
-            with DB() as stream_db:
-                for ev in run_react_agent_stream(stream_db, org, device, question, prior_turns=prior_snapshot):
-                    ev_type = ev["type"]
-                    if ev_type == "complete":
-                        final_result = ev["result"]
-                    else:
-                        yield _sse(ev_type, {k: v for k, v in ev.items() if k != "type"})
+            yield _sse("start", {"turnId": turn_id, "sequence": position, "text": question})
+            yield _sse("step", {"step": 1, "phase": "action", "label": "检索适用资料并核验依据", "args": {}})
+            with DB() as read_db:
+                pending = need(find(read_db, org, "turn", id=turn_id))
+                result = answer_turn(read_db, org, pending)
             with DB.begin() as write_db:
+                s_row = find(write_db, org, "session", id=sid, lock=True)
                 t_row = find(write_db, org, "turn", id=turn_id, lock=True)
-                s_row = find(write_db, org, "session", id=sid)
                 u_row = find(write_db, org, "user", key=user_key)
-                if t_row and final_result:
-                    t_row.change(
-                        "done",
-                        decision=final_result["decision"],
-                        answer=final_result["answer"],
-                        referenceIds=final_result["referenceIds"],
-                        reactSteps=final_result["reactSteps"],
-                        engine=final_result["engine"],
-                        modelDegraded=final_result.get("modelDegraded", False),
-                        contextStart=position,
-                    )
-                    write_db.flush()
-                    view_payload = turn_view(write_db, u_row, t_row, s_row) if (u_row and s_row) else t_row.view()
-                    yield _sse("done", {"turn": view_payload})
+                if not s_row or s_row.status == "deleted" or not t_row or t_row.status != "streaming" or not u_row:
+                    raise ValueError("会话已不可用")
+                finish_answer(write_db, org, s_row, t_row, result)
+                write_db.flush()
+                view_payload = turn_view(write_db, u_row, t_row, s_row)
+            completed = True
+            yield _sse("meta", {"engine": result["engine"]})
+            yield _sse("step", result["reactSteps"][-1])
+            # Only render verified text. Never show raw model output before citation checks.
+            answer = view_payload.get("answer", "")
+            for start in range(0, len(answer), 36):
+                yield _sse("token", {"delta": answer[start:start + 36]})
+            yield _sse("done", {"turn": view_payload})
         except Exception as exc:
             logging.getLogger("maintenance.agent").warning("stream turn %s failed: %s", turn_id, type(exc).__name__)
-            with DB.begin() as write_db:
-                t_row = find(write_db, org, "turn", id=turn_id, lock=True)
-                if t_row and t_row.status == "streaming":
-                    t_row.change("done", decision="error", referenceIds=[], reactSteps=[],
-                                 answer="问答服务暂时不可用，请重试或将问题转交专家。")
+            if not completed:
+                fail_if_pending()
+                completed = True
             yield _sse("error", {"message": "问答服务暂时不可用，请重试"})
+        finally:
+            if not completed:
+                fail_if_pending()
 
     return StreamingResponse(
         event_stream(),
@@ -267,7 +266,7 @@ def redact(value):
 
 
 _SENTENCE_BREAK = re.compile(r"(?<=[。！？!?])|(?<=\.)\s+(?=[A-Z])|\n+")
-_WORKORDER_QUESTION = re.compile(r"历史工单|历史记录|过往工单|类似工单|演示工单|工单里|工单记录")
+_WORKORDER_QUESTION = re.compile(r"历史工单|历史记录|过往工单|类似工单|相似工单|演示工单|工单里|工单记录")
 _CASE_QUESTION = re.compile(r"事故|案例|复盘|通报")
 _HISTORICAL_ACTION_LOOKUP = re.compile(
     r"(?:历史(?:案例|工单|记录)|已结单(?:案例|工单)|过往(?:案例|工单)|(?:案例|工单|复盘)(?:中|里))"
@@ -588,7 +587,7 @@ def finding_text(quote, text):
 
 
 def grounded_answer(question, evidence, primary="manual", fault_keys=(), *,
-                    previous=(), last_follow_up="", inspection_texts=None, troubleshooting=False, full_procedure=False):
+                    previous=(), last_follow_up="", inspection_texts=None, troubleshooting=False, full_procedure=False, ai=None):
     available, lines = [], {}
     direct_lookup = primary == "manual" and not troubleshooting and bool(_DIRECT_LOOKUP.search(question))
     for index, item in enumerate(evidence, start=1):
@@ -613,7 +612,7 @@ def grounded_answer(question, evidence, primary="manual", fault_keys=(), *,
         if check_lines:
             entry["checkLines"] = check_lines
         available.append(entry)
-    response = model_call("chat/completions", {
+    payload = {
         "model": cfg.chat_model, "temperature": 0, "max_tokens": 900,
         "response_format": {"type": "json_object"},
         "messages": [
@@ -625,7 +624,10 @@ def grounded_answer(question, evidence, primary="manual", fault_keys=(), *,
                 "directLookup": direct_lookup, "lastFollowUp": last_follow_up, "evidence": available,
             }, ensure_ascii=False)},
         ],
-    })
+    }
+    response = (model_call("chat/completions", payload) if ai is None else
+                chat_completion(ai, payload["messages"], temperature=0, max_tokens=900,
+                                response_format=payload["response_format"], timeout=12))
     reply = json.loads(response["choices"][0]["message"]["content"])
     claims = reply["claims"]
     if not isinstance(claims, list) or not 1 <= len(claims) <= 4:
@@ -665,38 +667,42 @@ def grounded_answer(question, evidence, primary="manual", fault_keys=(), *,
     return sections, [evidence[index - 1]["id"] for index in references], follow_up
 
 
-def answer_turn(db, org, turn):
-    from .agent import run_react_agent
+def finish_answer(db, org, session, turn, result):
+    conflict_device = result.pop("_conflictDevice", None)
+    if conflict_device:
+        result["expertTaskId"] = expert_task(
+            db, org, session, turn, conflict_device, "多份手册命中同一故障码").id
+    turn.change("done", **result)
 
+
+def answer_turn(db, org, turn):
     session = need(find(db, org, "session", id=turn.owner))
     user = need(find(db, org, "user", key=session.owner))
-    if user.status != "active":
-        raise ValueError("用户访问已撤销")
+    if user.status != "active" or session.status == "deleted":
+        raise ValueError("会话不可用")
     device = device_for(db, user, session.data["deviceId"])
-    prior = [
-        {"text": row.data.get("text", ""), "answer": row.data.get("answer", "")}
-        for row in session_turns(db, org, session)
-        if row.data["sequence"] < turn.data["sequence"] and row.status == "done"
+    prior = [row for row in session_turns(db, org, session)
+             if row.data["sequence"] < turn.data["sequence"] and row.status == "done"
+             and row.data.get("decision") not in {"error", "expired"}]
+    trace = {}
+    result = answer_question(db, org, user, device, turn.data["text"], prior=prior,
+                             sequence=turn.data["sequence"], trace=trace)
+    count = len(result["referenceIds"])
+    result["engine"] = "llm_react" if trace.get("modelAnswered") else "local_react"
+    result["reactSteps"] = [
+        {"step": 1, "phase": "action", "label": "检索适用资料并核验依据", "args": {}},
+        {"step": 1, "phase": "observation", "summary": f"核验后保留 {count} 条引用", "hitCount": count},
     ]
-    result = run_react_agent(db, org, device, turn.data["text"], prior_turns=prior)
     if cfg.rag_trace:
         logging.getLogger("maintenance.worker").info("rag_trace %s", json.dumps({
-            "turnId": turn.id, "engine": result.get("engine"), "steps": len(result.get("reactSteps", [])),
-            "decision": result["decision"], "citations": result["referenceIds"],
-            "modelDegraded": result.get("modelDegraded", False),
+            "turnId": turn.id, **trace, "decision": result["decision"],
+            "citations": result["referenceIds"], "modelDegraded": result.get("modelDegraded", False),
         }, ensure_ascii=False))
-    return {
-        "decision": result["decision"],
-        "answer": result["answer"],
-        "referenceIds": result["referenceIds"],
-        "reactSteps": result["reactSteps"],
-        "engine": result["engine"],
-        "modelDegraded": result.get("modelDegraded", False),
-        "contextStart": turn.data["sequence"],
-    }
+    return result
 
 
 def answer_question(db, org, user, device, text, *, prior=(), sequence=1, preview_source=None, trace=None):
+    ai = stored_ai_settings(db, org)
     current_codes = fault_codes(text, device)
     current_signals = symptom_signals(text)
     named = named_fault_matches(db, org, device, text, preview_source) if not current_codes else []
@@ -720,7 +726,8 @@ def answer_question(db, org, user, device, text, *, prior=(), sequence=1, previe
         return dict(decision="clarify", referenceIds=list(dict.fromkeys(chunk for _, chunk in named[:6])),
                     answer=f"当前设备手册中有多条同名故障，报码包括 {codes}。请核对面板上的完整故障码。",
                     contextStart=context_start)
-    wants_procedure = bool(_PROCEDURE_QUESTION.search(text) or reporting_observations or (
+    wants_procedure = bool(_PROCEDURE_QUESTION.search(text) or reporting_observations or
+                           (requested and re.search(r"第[一二三四五六七八九十\d]+步", text)) or (
         _ADVANCE.search(text) and (requested or current_signals or any(
             _PROCEDURE_QUESTION.search(row.data["text"]) for row in prior
             if row.data["sequence"] >= context_start))))
@@ -742,8 +749,8 @@ def answer_question(db, org, user, device, text, *, prior=(), sequence=1, previe
                     details = tuple(dict.fromkeys((*symptom_details(earlier_text), *details)))
                     break
     category = primary if primary != "manual" else None
-    candidates, ambiguous = retrieve(db, org, device, query, signals=signals, details=details,
-                                     preview_source=preview_source, trace=trace, category=category)
+    candidates, ambiguous = retrieve(db, org, device, query, limit=ai["topK"] if ai else 6, signals=signals, details=details,
+                                     preview_source=preview_source, trace=trace, category=category, ai=ai)
     observation = next((item.get("matchedObservation") for item in candidates if item.get("matchedObservation")), "")
     if (primary == "manual" and requested and not wants_procedure and not safety_question
             and candidates and all(item["category"] != "manual" for item in candidates)):
@@ -861,7 +868,7 @@ def answer_question(db, org, user, device, text, *, prior=(), sequence=1, previe
                     return data
                 data["referenceIds"] = [item["id"] for item in candidates]
                 condition = "历史记录供复盘参考。本次现场原因和处置仍需核实。"
-            approved_context = [] if excerpt or preview_source is not None else model_evidence(db, org, candidates, primary)
+            approved_context = [] if excerpt or preview_source is not None else model_evidence(db, org, candidates, primary, ai=ai)
             sections, references, follow_up = [], [], ""
             inspection_texts = None
             if approved_context:
@@ -881,7 +888,9 @@ def answer_question(db, org, user, device, text, *, prior=(), sequence=1, previe
                     sections, references, follow_up = grounded_answer(
                         text, approved_context, primary, requested, previous=context, last_follow_up=last_follow_up,
                         inspection_texts=inspection_texts, troubleshooting=wants_procedure or code_lookup,
-                        full_procedure=bool(excerpt))
+                        full_procedure=bool(excerpt), ai=ai)
+                    if trace is not None:
+                        trace["modelAnswered"] = bool(sections)
                 except (ValueError, RuntimeError, TypeError, KeyError, IndexError, httpx.HTTPError):
                     data["modelDegraded"] = True
             if excerpt:

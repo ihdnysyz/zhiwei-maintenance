@@ -159,7 +159,8 @@ def test_import_review_ask_and_close_workorder(services, monkeypatch):
     assert any(row["id"] == source_id and row["active"]
                for row in get(client, f"/sources?deviceId={first['id']}"))
     assert source_id not in {row["id"] for row in get(client, f"/sources?deviceId={second['id']}")}
-    assert any(event["action"] == "资料解析完成，已自动生效" and event["actor"] == "worker"
+    assert any(event["action"].startswith("RAG 索引完成（") and event["action"].endswith("已自动生效")
+               and event["actor"] == "worker"
                for event in source["operationHistory"])
     post(client, f"/sources/{source_id}/actions", dict(revision=source["revision"], action="approve"), 403)
     post(client, "/auth/login", dict(org="another_org", username="admin", password="local-test-password"))
@@ -432,7 +433,7 @@ def test_formal_writeback_recovers_by_original_request(services, monkeypatch):
 
 def test_semantic_retrieval_and_rls(services, monkeypatch):
     from sqlalchemy import select, text
-    from maintenance import knowledge
+    from maintenance import knowledge, rag
     from maintenance.db import Chunk, DB, find, set_org
 
     client, _ = services
@@ -448,7 +449,9 @@ def test_semantic_retrieval_and_rls(services, monkeypatch):
         expected = row.id
     monkeypatch.setattr(knowledge.cfg, "allow_model_data", True)
     monkeypatch.setattr(knowledge.cfg, "embedding_model", "validation-vector")
-    monkeypatch.setattr(knowledge, "model_call", lambda *_: {"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]})
+    monkeypatch.setattr(knowledge.cfg, "model_url", "https://model.example.invalid")
+    monkeypatch.setattr(knowledge.cfg, "chat_model", "test-chat")
+    monkeypatch.setattr(rag, "embed_texts_remote", lambda *_: [[1.0, 0.0, 0.0]])
     post(client, "/auth/demo", {"role": "tech"})
     device = get(client, "/devices")[0]
     ranked = get(client, f"/knowledge/search?deviceId={device['id']}&q=checkVector")
@@ -457,7 +460,7 @@ def test_semantic_retrieval_and_rls(services, monkeypatch):
 
 def test_deepseek_connection_probe_uses_fixed_prompt(services, monkeypatch):
     import httpx
-    from maintenance import knowledge
+    from maintenance import knowledge, model_config
 
     client, _ = services
     post(client, "/auth/demo", {"role": "tech"})
@@ -478,8 +481,8 @@ def test_deepseek_connection_probe_uses_fixed_prompt(services, monkeypatch):
         return httpx.Response(200, request=httpx.Request("POST", url),
                               json={"choices": [{"message": {"content": '{"ok":true}'}}]})
 
-    monkeypatch.setattr(knowledge._model_http, "post", send)
-    assert post(client, "/integrations/model/test") == {"status": "ok", "model": "deepseek-flash"}
+    monkeypatch.setattr(model_config._http, "post", send)
+    assert post(client, "/integrations/model/test") == {"status": "ok", "model": "deepseek-flash", "embeddingModel": "", "embeddingDim": 0}
     assert outbound[0]["messages"] == [{"role": "user", "content": 'Return this JSON object exactly: {"ok":true}'}]
     assert outbound[0]["thinking"] == {"type": "disabled"}
 
@@ -564,9 +567,9 @@ def test_numeric_fault_queries_are_precise_and_answer_without_external_model(ser
         result = ask(path, question)
         assert result["decision"] == "answer", (question, result["answer"])
         assert "登记记录缺失" in result["answer"] and "对照归档编号" in result["answer"]
-        assert [row["position"] for row in result["citations"]] == ["故障码 4110 记录异常"]
+        assert [row["position"] for row in result["citations"]] == ["故障码 4110 记录异常 · 4110"]
         ranked = client.get("/api/v1/knowledge/search", params={"deviceId": device["id"], "q": question})
-        assert ranked.status_code == 200 and [row["position"] for row in ranked.json()] == ["故障码 4110 记录异常"]
+        assert ranked.status_code == 200 and [row["position"] for row in ranked.json()] == ["故障码 4110 记录异常 · 4110"]
 
     path = thread()
     assert ask(path, "4110")["decision"] == "answer"
@@ -575,7 +578,7 @@ def test_numeric_fault_queries_are_precise_and_answer_without_external_model(ser
     assert draft["fields"]["faultCode"] == "4110" and draft["origins"]["faultCode"] == "当前诊断上下文"
     switched = ask(path, "4210是什么故障？")
     assert "计数记录不一致" in switched["answer"] and "对照归档编号" not in switched["answer"]
-    assert [row["position"] for row in switched["citations"]] == ["故障码 4210 计数异常"]
+    assert [row["position"] for row in switched["citations"]] == ["故障码 4210 计数异常 · 4210"]
     corrected_path = thread()
     ask(corrected_path, "4110")
     corrected = ask(corrected_path, "不是这个，是4210")
@@ -597,7 +600,7 @@ def test_numeric_fault_queries_are_precise_and_answer_without_external_model(ser
             assert len(response["citations"]) == 1 and f"故障码 {code} " in response["citations"][0]["position"]
     combined = ask(thread(), "4110和4210分别是什么故障？")
     assert combined["decision"] == "answer" and "登记记录缺失" in combined["answer"] and "计数记录不一致" in combined["answer"]
-    assert {row["position"] for row in combined["citations"]} == {"故障码 4110 记录异常", "故障码 4210 计数异常"}
+    assert {row["position"] for row in combined["citations"]} == {"故障码 4110 记录异常 · 4110", "故障码 4210 计数异常 · 4210"}
     for question, expected in (("参数 4110 是什么意思？", "台账核对"), ("4110 W 是什么功率？", "额定功率为 4110 W")):
         response = ask(thread(), question)
         assert response["decision"] == "answer" and expected in response["answer"], (question, response["answer"])
@@ -616,7 +619,7 @@ def test_numeric_fault_queries_are_precise_and_answer_without_external_model(ser
     assert fault_codes("故障码 4110 和 4210", device) == {"4110", "4210"}
     unsafe = ask(thread(), "4110可以带电拆卸吗？")
     assert unsafe["decision"] == "safety" and "对照归档编号" not in unsafe["answer"]
-    assert [row["position"] for row in unsafe["citations"]] == ["故障码 4110 记录异常"]
+    assert [row["position"] for row in unsafe["citations"]] == ["故障码 4110 记录异常 · 4110"]
 
 
 def test_grounding_rejects_missing_lines_and_keeps_qualifiers(services, monkeypatch):
@@ -1079,7 +1082,7 @@ def test_independent_import_formats(services, monkeypatch, suffix, category, bod
     citations = answer.get("citations", [])
     assert answer["decision"] == "answer", answer["answer"]
     assert [row["sourceId"] for row in citations] == [source_id]
-    assert citations[0]["position"] == position
+    assert citations[0]["position"].split(" · ", 1)[0] == position
     assert expected in answer["answer"] and expected in citations[0]["text"]
     if suffix == "md" and "F23" in body:
         assert "查验样本批号" not in answer["answer"] and "验收阶段仅核对记录。" in answer["answer"]
@@ -1353,3 +1356,103 @@ def test_completed_filter_applies_before_list_limit(services):
     post(client, "/auth/demo", {"role": "library"})
     assert closed_id in {row["id"] for row in get(client, "/completed")}
 
+
+
+
+def test_streaming_answers_match_saved_turn_and_draft_context(services):
+    client, _ = services
+    post(client, "/auth/demo", {"role": "tech"})
+    device = next(row for row in get(client, "/devices") if row["number"] == "TEST-DEVICE-1")
+
+    def ask(session, text, message_id=None):
+        path = f"/sessions/{session['id']}/turns"
+        body = {"text": text, "clientMessageId": message_id or uuid4().hex}
+        response = client.post("/api/v1" + path + "/stream", json=body)
+        assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
+        events = [(event.removeprefix("event: "), json.loads(data.removeprefix("data: ")))
+                  for event, data in (block.split("\n", 1) for block in response.text.strip().split("\n\n"))]
+        assert events[-1][0] == "done"
+        turn = events[-1][1]["turn"]
+        assert get(client, f"{path}/{turn['id']}") == turn
+        emitted = "".join(data["delta"] for name, data in events if name == "token")
+        assert emitted == (turn["answer"] if events[0][0] != "done" else "")
+        return turn
+
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    missing = ask(session, "ZZ999 温度告警是什么意思？")
+    assert missing["decision"] == "no_evidence" and not missing["citations"]
+
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    mid = uuid4().hex
+    first = ask(session, "E07 是什么故障？", mid)
+    assert first["decision"] in {"answer", "evidence"} and first["citations"]
+    assert ask(session, "E07 是什么故障？", mid)["id"] == first["id"]
+    followup = ask(session, "那第一步该检查什么？")
+    assert "ZZ999" not in followup["answer"] and followup["decision"] != "error"
+    draft = post(client, "/drafts", {"sessionId": session["id"]}, 201)
+    assert draft["fields"]["faultCode"] == "E07"
+    assert draft["origins"]["faultCode"] == "当前诊断上下文"
+
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    history = ask(session, "这个设备的冷却塔标准工况有没有类似工单？")
+    assert all(citation["category"] == "workorder" for citation in history["citations"])
+
+
+def test_stream_error_releases_turn_for_retry(services, monkeypatch):
+    client, _ = services
+    from maintenance import conversations
+    post(client, "/auth/demo", {"role": "tech"})
+    device = get(client, "/devices")[0]
+    session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+    path = f"/api/v1/sessions/{session['id']}/turns/stream"
+
+    def fail_answer(*args):
+        raise RuntimeError("simulated failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(conversations, "answer_turn", fail_answer)
+        failed = client.post(path, json={"text": "E07", "clientMessageId": uuid4().hex})
+        assert "event: error" in failed.text
+    assert get(client, f"/sessions/{session['id']}")["turns"][0]["decision"] == "error"
+    retry = client.post(path, json={"text": "E07", "clientMessageId": uuid4().hex})
+    assert "event: done" in retry.text and "event: error" not in retry.text
+
+
+def test_stream_uses_saved_model_configuration_and_verifies_citations(services, monkeypatch):
+    import httpx
+    from maintenance import model_config
+    from maintenance.db import DB, find
+
+    client, _ = services
+    with DB.begin() as db:
+        assert find(db, "demo", "settings", key=model_config.SETTINGS_KEY) is None
+        model_config.save_ai_settings(db, "demo", {
+            "enabled": True, "chatUrl": "https://model.example.invalid/v1", "chatModel": "stored-model",
+        })
+    calls = []
+
+    def fake_post(url, *, headers, json, **options):
+        assert url == "https://model.example.invalid/v1/chat/completions"
+        assert json["model"] == "stored-model"
+        calls.append(json)
+        line = model_line(json, TEST_MANUAL_FACT)
+        import json as encoder
+        body = {"claims": [{"line": line}, {"line": 999999, "text": "不可引用的模型输出"}]}
+        return httpx.Response(200, request=httpx.Request("POST", url),
+                              json={"choices": [{"message": {"content": encoder.dumps(body)}}]})
+
+    monkeypatch.setattr(model_config._http, "post", fake_post)
+    try:
+        post(client, "/auth/demo", {"role": "tech"})
+        device = next(row for row in get(client, "/devices") if row["number"] == "TEST-DEVICE-1")
+        session = post(client, "/sessions", {"deviceId": device["id"]}, 201)
+        path = f"/api/v1/sessions/{session['id']}/turns/stream"
+        response = client.post(path, json={"text": "E07 温度告警可能与什么有关？", "clientMessageId": uuid4().hex})
+        assert "event: done" in response.text
+        assert "不可引用的模型输出" not in response.text
+        assert calls
+        turn = get(client, f"/sessions/{session['id']}")["turns"][0]
+        assert turn["decision"] == "evidence" and turn["modelDegraded"]
+    finally:
+        with DB.begin() as db:
+            db.delete(find(db, "demo", "settings", key=model_config.SETTINGS_KEY))

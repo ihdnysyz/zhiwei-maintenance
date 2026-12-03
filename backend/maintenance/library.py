@@ -12,7 +12,7 @@ from sqlalchemy import delete, func, select
 from .common import actor, device_for, fail, get_db, need, permitted_device, revision
 from .db import Chunk, FaultIndex, Record, Scope, add, audit, audit_events, cfg, current_scopes, digest, enqueue, find, records, scopes, set_org
 from .knowledge import applicability, authorized_citation, fault_index_entries, model_approval_endpoint
-from .model_config import get_ai_settings
+from .model_config import stored_ai_settings, get_ai_settings
 from .permissions import Perm, can_manage_knowledge, require_perm
 from .rag import embed_documents, hybrid_search
 
@@ -293,7 +293,7 @@ def get_source(source_id: str, deviceId: str = "", user=Depends(actor), db=Depen
         Scope.number == row.data["number"]).order_by(Scope.start.desc()))] if manager else []
     active = db.scalar(current_scopes(user.org).where(Scope.source == row.id, Scope.status == "bind").limit(1)) is not None
     if manager:
-        host, endpoint_key = model_approval_endpoint()
+        host, endpoint_key = model_approval_endpoint(stored_ai_settings(db, user.org))
         codes = select(FaultIndex.code).where(FaultIndex.org == user.org, FaultIndex.source == row.id).distinct()
         declared_codes = codes.where(FaultIndex.declared.is_(True))
         declared_count = db.scalar(select(func.count()).select_from(declared_codes.subquery()))
@@ -312,7 +312,7 @@ def get_source(source_id: str, deviceId: str = "", user=Depends(actor), db=Depen
 @router.post("/sources/{source_id}/trial")
 def source_trial(source_id: str, body: SourceTrial,
                  user=Depends(actor), db=Depends(get_db, scope="function")):
-    from .agent import run_react_agent
+    from .conversations import answer_question
 
     require_perm(user, Perm.KNOWLEDGE_MANAGE, Perm.KNOWLEDGE_REVIEW)
     source = need(find(db, user.org, "source", id=source_id))
@@ -326,8 +326,10 @@ def source_trial(source_id: str, body: SourceTrial,
         return dict(decision="out_of_scope", answer="所选设备的型号或批次不在这份资料的适用范围内。",
                     hits=[], referenceIds=[], requestedCodes=[], reactSteps=[], availableInAsk=False)
     applicable, ambiguous = applicability(db, user.org, device)
-    result = run_react_agent(db, user.org, device, body.question, preview_source=source)
-    return {**result, "availableInAsk": not ambiguous and source.id in applicable}
+    result = answer_question(db, user.org, user, device, body.question, preview_source=source)
+    result.pop("_conflictDevice", None)
+    return {**result, "hits": result.get("hits", []), "requestedCodes": result.get("requestedCodes", []),
+            "reactSteps": [], "availableInAsk": not ambiguous and source.id in applicable}
 
 
 @router.get("/knowledge/search")
@@ -433,7 +435,7 @@ def action(source_id: str, body: SourceAction, request: Request, user=Depends(ac
         if body.action == "reject" and not body.note.strip():
             fail(422, "REVIEW_NOTE_REQUIRED", "请填写退回原因")
         approved = body.action == "approve"
-        endpoint_key = model_approval_endpoint()[1] if body.allowExternalModel else ""
+        endpoint_key = model_approval_endpoint(stored_ai_settings(db, user.org))[1] if body.allowExternalModel else ""
         if body.allowExternalModel and not endpoint_key:
             fail(409, "MODEL_APPROVAL_DISABLED", "当前未启用按资料授权的回答模型")
         source.change("approved" if approved else "returned", reviewer=user.key, note=body.note,
@@ -444,7 +446,7 @@ def action(source_id: str, body: SourceAction, request: Request, user=Depends(ac
     elif body.action == "authorize_model" and source.status == "published" and data.get("publishOnParse"):
         if user.key == source.owner:
             fail(403, "INDEPENDENT_REVIEW", "请由独立专家授权回答模型")
-        endpoint_key = model_approval_endpoint()[1]
+        endpoint_key = model_approval_endpoint(stored_ai_settings(db, user.org))[1]
         if not endpoint_key:
             fail(409, "MODEL_APPROVAL_DISABLED", "当前未启用按资料授权的回答模型")
         source.change(approvedModelEndpoint=endpoint_key)

@@ -14,11 +14,11 @@ from .db import Chunk, FaultIndex, Record, cfg, find, records, set_org
 from .knowledge import (
     applicability,
     citation,
-    code_key,
     fault_codes,
     fault_sections,
     normalize_code_text,
     normalize_fault_tables,
+    retrieve,
 )
 from .model_config import embed_texts_remote, embedding_ready
 
@@ -231,7 +231,7 @@ def _bm25_scores(query_tokens: list[str], docs: list[tuple[str, list[str]]]) -> 
     return scores
 
 
-def _vector_scores(db, org: str, source_ids: set[str], query: str, settings: dict) -> dict[str, float]:
+def _vector_scores(db, org: str, source_ids: set[str], query: str, settings: dict, *, include_local=True) -> dict[str, float]:
     """Compute vector cosine similarity against remote embeddings (if present) and/or local embeddings."""
     set_org(db, org)
     # Inspect which embedding models exist in these sources
@@ -273,7 +273,7 @@ def _vector_scores(db, org: str, source_ids: set[str], query: str, settings: dic
             pass
 
     # 2) Local dense feature vectors (also covers chunks embedded locally or while remote is unconfigured)
-    if LOCAL_EMBEDDING_MODEL in models_present:
+    if include_local and LOCAL_EMBEDDING_MODEL in models_present:
         q_local = local_embed(query)
         rows = db.execute(select(Chunk.id, Chunk.embedding).where(
             Chunk.org == org, Chunk.source.in_(source_ids),
@@ -290,7 +290,10 @@ def _vector_scores(db, org: str, source_ids: set[str], query: str, settings: dic
 def hybrid_search(db, org: str, device: dict, query: str, settings: dict, *,
                   category: str | None = None, fault_code: str = "", top_k: int = 6,
                   preview_source=None) -> tuple[list[dict], bool]:
-    """Standard Hybrid RAG retrieval: BM25 + Dense Vector + FaultIndex fused with RRF."""
+    """Use the fault index for fault queries, and hybrid ranking for descriptive queries."""
+    if fault_code.strip() or fault_codes(query, device):
+        return retrieve(db, org, device, f"故障码 {fault_code.strip()}" if fault_code.strip() else query,
+                        limit=top_k, category=category, preview_source=preview_source)
     set_org(db, org)
     ids, ambiguous = ({preview_source.id: 0}, False) if preview_source is not None else applicability(db, org, device)
     if ambiguous or not ids:
@@ -310,20 +313,8 @@ def hybrid_search(db, org: str, device: dict, query: str, settings: dict, *,
     if not chunks:
         return [], False
 
-    # Signal 1: Exact / normalized FaultIndex lookup
-    requested_codes = {code_key(c) for c in fault_codes(query, device)}
-    if fault_code.strip():
-        requested_codes.add(code_key(fault_code.strip()))
-    fault_hits: dict[str, float] = defaultdict(float)
-    if requested_codes:
-        matches = db.execute(select(FaultIndex.chunk, FaultIndex.declared).where(
-            FaultIndex.org == org, FaultIndex.source.in_(source_id_set), FaultIndex.code.in_(requested_codes)
-        )).all()
-        for cid, declared in matches:
-            fault_hits[cid] += 2.0 if declared else 1.0
-
-    # Signal 2: Okapi BM25
-    q_tokens = tokenize(query + (" " + fault_code if fault_code else ""))
+    # Descriptive queries use BM25 and vector cosine fused with RRF.
+    q_tokens = tokenize(query)
     docs = []
     chunk_by_id: dict[str, Chunk] = {}
     for ch in chunks:
@@ -341,9 +332,8 @@ def hybrid_search(db, org: str, device: dict, query: str, settings: dict, *,
     k = max(1, int(cfg.rrf_k or 60))
     bm25_rank = {cid: idx + 1 for idx, cid in enumerate(sorted(bm25, key=bm25.get, reverse=True))}
     vec_rank = {cid: idx + 1 for idx, cid in enumerate(sorted(vec_sim, key=vec_sim.get, reverse=True))}
-    fault_rank = {cid: idx + 1 for idx, cid in enumerate(sorted(fault_hits, key=fault_hits.get, reverse=True))}
 
-    candidate_ids = set(bm25_rank) | set(vec_rank) | set(fault_rank)
+    candidate_ids = set(bm25_rank) | set(vec_rank)
     if not candidate_ids:
         return [], False
 
@@ -358,19 +348,17 @@ def hybrid_search(db, org: str, device: dict, query: str, settings: dict, *,
             rrf += 1.0 / (k + bm25_rank[cid])
         if cid in vec_rank:
             rrf += 1.0 / (k + vec_rank[cid])
-        if cid in fault_rank:
-            rrf += 2.5 / (k + fault_rank[cid])
         # Slight preference for more specific device/batch scope & manuals on ties
         scope_rank = ids[ch.source]
         scope_bonus = max(0.0, (4 - scope_rank) * 0.0005)
         manual_bonus = 0.0004 if src.data.get("category") == "manual" else 0.0
         total = rrf + scope_bonus + manual_bonus
-        scored.append((total, ch, bm25.get(cid, 0.0), vec_sim.get(cid, 0.0), fault_hits.get(cid, 0.0)))
+        scored.append((total, ch, bm25.get(cid, 0.0), vec_sim.get(cid, 0.0)))
 
     scored.sort(key=lambda item: -item[0])
     seen = set()
     results = []
-    for total, ch, bm25_val, vec_val, fault_val in scored:
+    for total, ch, bm25_val, vec_val in scored:
         key = (ch.source, ch.position, ch.body)
         if key in seen:
             continue
@@ -379,7 +367,7 @@ def hybrid_search(db, org: str, device: dict, query: str, settings: dict, *,
         item["score"] = round(total, 5)
         item["bm25"] = round(bm25_val, 3)
         item["vectorSim"] = round(vec_val, 3)
-        item["faultMatch"] = bool(fault_val > 0)
+        item["faultMatch"] = False
         results.append(item)
         if len(results) >= top_k:
             break
@@ -388,7 +376,7 @@ def hybrid_search(db, org: str, device: dict, query: str, settings: dict, *,
 
 def lookup_fault_code(db, org: str, device: dict, code: str, settings: dict, *,
                       top_k: int = 6, preview_source=None) -> tuple[list[dict], bool]:
-    """Targeted exact + fuzzy fault-code retrieval."""
+    """Targeted fault-code retrieval without substituting loosely related codes."""
     clean = code.strip()
     if not clean:
         return [], False
