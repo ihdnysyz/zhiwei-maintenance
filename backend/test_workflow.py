@@ -1456,3 +1456,44 @@ def test_stream_uses_saved_model_configuration_and_verifies_citations(services, 
     finally:
         with DB.begin() as db:
             db.delete(find(db, "demo", "settings", key=model_config.SETTINGS_KEY))
+
+
+def test_embedding_only_probe_and_provider_key_isolation(services, monkeypatch):
+    import httpx
+    from maintenance import model_config
+    from maintenance.db import DB, find
+
+    client, _ = services
+    post(client, "/auth/demo", {"role": "platform"})
+    destinations = []
+
+    def fake_post(url, *, headers, json, **options):
+        destinations.append(url)
+        if url.endswith("/chat/completions"):
+            assert headers == {"Authorization": "Bearer test-chat-token"}
+            value = {"choices": [{"message": {"content": '{"ok":true}'}}]}
+        else:
+            assert url == "https://embedding.example.invalid/v1/embeddings"
+            assert headers == {} and json["input"] == ["ping"]
+            value = {"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}
+        return httpx.Response(200, request=httpx.Request("POST", url), json=value)
+
+    monkeypatch.setattr(model_config._http, "post", fake_post)
+    embedding = {"embeddingUrl": "https://embedding.example.invalid/v1", "embeddingModel": "test-vector"}
+    try:
+        assert client.put("/api/v1/settings/ai", json=embedding).status_code == 200
+        assert post(client, "/integrations/model/test") == {
+            "status": "ok", "model": "", "embeddingModel": "test-vector", "embeddingDim": 3,
+        }
+        both = {**embedding, "chatUrl": "https://chat.example.invalid/v1",
+                "chatModel": "test-chat", "chatApiKey": "test-chat-token"}
+        assert client.put("/api/v1/settings/ai", json=both).status_code == 200
+        assert post(client, "/integrations/model/test")["model"] == "test-chat"
+        assert destinations == ["https://embedding.example.invalid/v1/embeddings",
+                                "https://chat.example.invalid/v1/chat/completions",
+                                "https://embedding.example.invalid/v1/embeddings"]
+    finally:
+        with DB.begin() as db:
+            settings = find(db, "demo", "settings", key=model_config.SETTINGS_KEY)
+            if settings:
+                db.delete(settings)

@@ -903,14 +903,13 @@ def retrieve(db, org, device, query, limit=6, *, signals=(), details=(), preview
         except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
             pass
     if not faults:
-        from .conversations import redact
         from .rag import _vector_scores
         # Local feature hashing only reorders eligible text matches. It is not independent evidence.
         # Source-level review disables remote query embedding on this answer path.
         dense_settings = ai if ai and not cfg.model_source_review and preview_source is None else {}
         local_rank = _vector_scores(db, org, set(ids), query, {})
         if dense_settings and not signals and not parameter_numbers:
-            remote = _vector_scores(db, org, set(ids), redact(query), dense_settings, include_local=False)
+            remote = _vector_scores(db, org, set(ids), query, dense_settings, include_local=False)
             for key, value in remote.items():
                 if value >= cfg.embedding_min_similarity:
                     semantic[key] = value

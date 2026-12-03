@@ -368,25 +368,28 @@ def operations(user=Depends(actor), db=Depends(get_db, scope="function")):
 def test_model_connection(user=Depends(actor), db=Depends(get_db, scope="function")):
     require_perm(user, Perm.SYSTEM_MANAGE)
     ai = get_ai_settings(db, user.org)
-    if not (ai["chatUrl"] and ai["chatModel"]):
-        fail(409, "MODEL_NOT_CONFIGURED", "请先填写对话模型接口地址与模型名称")
-    if urlsplit(ai["chatUrl"]).hostname == "api.deepseek.com" and not ai["chatApiKey"]:
+    can_chat = bool(ai["chatUrl"] and ai["chatModel"])
+    can_embed = bool(ai["embeddingModel"] and (ai["embeddingUrl"] or ai["chatUrl"]))
+    if not (can_chat or can_embed):
+        fail(409, "MODEL_NOT_CONFIGURED", "请先填写对话或向量模型的接口地址与模型名称")
+    if can_chat and urlsplit(ai["chatUrl"]).hostname == "api.deepseek.com" and not ai["chatApiKey"]:
         fail(409, "MODEL_NOT_CONFIGURED", "请先填写 DeepSeek API Key")
     try:
-        response = chat_completion(
-            ai,
-            [{"role": "user", "content": 'Return this JSON object exactly: {"ok":true}'}],
-            temperature=0,
-            max_tokens=96,
-            response_format={"type": "json_object"},
-            timeout=15.0,
-            ignore_enabled=True,
-        )
-        content = response["choices"][0]["message"]["content"]
-        if json.loads(content).get("ok") is not True:
-            raise ValueError("Unexpected test response")
+        if can_chat:
+            response = chat_completion(
+                ai,
+                [{"role": "user", "content": 'Return this JSON object exactly: {"ok":true}'}],
+                temperature=0,
+                max_tokens=96,
+                response_format={"type": "json_object"},
+                timeout=15.0,
+                ignore_enabled=True,
+            )
+            content = response["choices"][0]["message"]["content"]
+            if json.loads(content).get("ok") is not True:
+                raise ValueError("Unexpected test response")
         emb_dim = 0
-        if ai.get("embeddingModel"):
+        if can_embed:
             vecs = embed_texts_remote(ai, ["ping"], timeout=15.0, ignore_enabled=True)
             emb_dim = len(vecs[0]) if vecs else 0
     except httpx.HTTPStatusError as error:
@@ -406,7 +409,8 @@ def test_model_connection(user=Depends(actor), db=Depends(get_db, scope="functio
         fail(502, "MODEL_UNREACHABLE", f"无法连接模型服务（{diagnostic}），请检查网络和接口地址")
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
         fail(502, "MODEL_RESPONSE_INVALID", "模型未返回符合约定的响应，请检查模型名和接口协议")
-    return {"status": "ok", "model": ai["chatModel"], "embeddingModel": ai.get("embeddingModel", ""), "embeddingDim": emb_dim}
+    return {"status": "ok", "model": ai["chatModel"] if can_chat else "",
+            "embeddingModel": ai["embeddingModel"] if can_embed else "", "embeddingDim": emb_dim}
 
 
 class SubmissionAction(BaseModel):

@@ -3,8 +3,8 @@ import json
 import os
 import ssl
 import sys
-from urllib.parse import urlsplit
 from math import isfinite
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -354,8 +354,9 @@ def chat_completion_stream(settings: dict, messages: list[dict], *, temperature:
 
 def embed_texts_remote(settings: dict, texts: list[str], *, timeout: float = 30.0,
                        ignore_enabled: bool = False) -> list[list[float]]:
-    base = settings.get("embeddingUrl") or settings.get("chatUrl")
-    key = settings.get("embeddingApiKey") or settings.get("chatApiKey", "")
+    chat_base = settings.get("chatUrl", "").rstrip("/")
+    base = settings.get("embeddingUrl", "").rstrip("/") or chat_base
+    key = settings.get("embeddingApiKey") or (settings.get("chatApiKey", "") if base == chat_base else "")
     model = settings.get("embeddingModel", "")
     if not (base and model) or (not ignore_enabled and not settings.get("enabled")):
         raise RuntimeError("向量模型未启用或配置不完整")
@@ -372,4 +373,6 @@ def embed_texts_remote(settings: dict, texts: list[str], *, timeout: float = 30.
                 or any(type(x) not in {int, float} or not isfinite(x) for x in vec)
                 or not any(vec)):
             raise ValueError("向量服务返回无效向量")
+    if len({len(vector) for vector in vectors}) > 1:
+        raise ValueError("向量服务返回了不同维度的向量")
     return vectors

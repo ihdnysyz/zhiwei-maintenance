@@ -1,6 +1,6 @@
 """Standard RAG pipeline: structure-aware chunking, dense embeddings (remote + local fallback),
 BM25 + vector cosine + fault-code RRF hybrid retrieval, and neighbor context expansion."""
-from collections import Counter, defaultdict
+from collections import Counter
 import hashlib
 import math
 import re
@@ -10,7 +10,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import func, select, type_coerce
 from sqlalchemy.orm import defer
 
-from .db import Chunk, FaultIndex, Record, cfg, find, records, set_org
+from .db import Chunk, Record, cfg, find, records, set_org
 from .knowledge import (
     applicability,
     citation,
@@ -175,12 +175,14 @@ def embed_documents(settings: dict, texts: list[str]) -> tuple[list[list[float]]
     Returns (vectors, model_name, dimensions, degraded_to_local)."""
     if not texts:
         return [], "", 0, False
-    if embedding_ready(settings):
+    if not cfg.model_source_review and embedding_ready(settings):
         try:
             vectors: list[list[float]] = []
             for start in range(0, len(texts), 16):
                 batch = [t[:1800] for t in texts[start:start + 16]]
                 vectors.extend(embed_texts_remote(settings, batch))
+            if len({len(vector) for vector in vectors}) > 1:
+                raise ValueError("向量服务在不同批次返回了不同维度的向量")
             dim = len(vectors[0]) if vectors else 0
             return vectors, settings["embeddingModel"], dim, False
         except (httpx.HTTPError, KeyError, ValueError, TypeError, RuntimeError):
@@ -246,9 +248,11 @@ def _vector_scores(db, org: str, source_ids: set[str], query: str, settings: dic
     scores: dict[str, float] = {}
     remote_model = settings.get("embeddingModel", "")
     # 1) Remote neural embeddings
-    if remote_model and remote_model in models_present and embedding_ready(settings):
+    if remote_model and remote_model in models_present and not cfg.model_source_review and embedding_ready(settings):
         try:
-            q_vec = embed_texts_remote(settings, [query[:1800]])[0]
+            from .conversations import redact
+
+            q_vec = embed_texts_remote(settings, [redact(query)[:1800]])[0]
             if db.bind.dialect.name == "postgresql":
                 distance = type_coerce(Chunk.embedding, Vector()).cosine_distance(q_vec)
                 rows = db.execute(select(Chunk.id, distance).where(
@@ -258,7 +262,7 @@ def _vector_scores(db, org: str, source_ids: set[str], query: str, settings: dic
                 ).order_by(distance).limit(60)).all()
                 for cid, dist in rows:
                     sim = 1.0 - float(dist)
-                    if sim > 0.15:
+                    if sim >= cfg.embedding_min_similarity:
                         scores[cid] = max(scores.get(cid, 0.0), sim)
             else:
                 rows = db.execute(select(Chunk.id, Chunk.embedding).where(
@@ -267,7 +271,7 @@ def _vector_scores(db, org: str, source_ids: set[str], query: str, settings: dic
                 )).all()
                 for cid, emb in rows:
                     sim = _cosine(q_vec, emb)
-                    if sim > 0.15:
+                    if sim >= cfg.embedding_min_similarity:
                         scores[cid] = max(scores.get(cid, 0.0), sim)
         except (httpx.HTTPError, KeyError, ValueError, TypeError, RuntimeError):
             pass

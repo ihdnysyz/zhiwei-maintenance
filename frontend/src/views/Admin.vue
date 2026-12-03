@@ -213,8 +213,8 @@ function syncDevices() {
 function testModelConnection() {
   return operation(async () => {
     const result = await api<{ status: string; model: string; embeddingModel?: string; embeddingDim?: number }>('/integrations/model/test', 'POST')
-    const emb = result.embeddingModel ? ` · Embedding ${result.embeddingModel} (${result.embeddingDim}维)` : ''
-    notice(`连接成功 · ${result.model}${emb}`)
+    const models = [result.model, result.embeddingModel && `${result.embeddingModel}（${result.embeddingDim} 维）`].filter(Boolean)
+    notice('连接成功 · ' + models.join(' · '))
   })
 }
 function reconcile(row: Row, actionName: string) {
@@ -341,7 +341,7 @@ function reconcile(row: Row, actionName: string) {
                 <el-input v-model="aiForm.embeddingModel" placeholder="BAAI/bge-m3" />
               </el-form-item>
               <el-form-item label="向量 API Key（留空复用对话密钥）">
-                <el-input v-model="aiForm.embeddingApiKey" type="password" show-password :placeholder="aiForm.hasEmbeddingApiKey ? `已配置（${aiForm.embeddingApiKeyMask}）` : '留空复用对话 API Key'" autocomplete="off" />
+                <el-input v-model="aiForm.embeddingApiKey" type="password" show-password :placeholder="aiForm.hasEmbeddingApiKey ? `已配置（${aiForm.embeddingApiKeyMask}）` : '仅在同一接口地址时复用对话 API Key'" autocomplete="off" />
               </el-form-item>
             </div>
 

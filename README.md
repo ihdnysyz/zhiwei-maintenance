@@ -53,7 +53,7 @@ API_PROXY=http://127.0.0.1:8421 npm --prefix frontend run dev -- --port 5173
 
 大模型与向量参数无需写在 `.env` 中，登录主管理员账号后进入 **「系统管理 → 模型与 RAG」** 即可在线配置并测试连接：
 
-- **对话模型**：支持任意 OpenAI 兼容接口（DeepSeek / OpenAI / 通义千问 / Ollama / 硅基流动等），支持推理模型的思考流实时展示。
+- **对话模型**：支持 OpenAI 兼容接口（DeepSeek / OpenAI / 通义千问 / Ollama / 硅基流动等）。回答通过引用校验后分段展示。
 - **向量模型（Embedding）**：配置远程 Embedding 模型后可一键全量重建语义索引；留空时自动使用内置 256 维词项哈希向量（不是预训练语义模型）。故障码查询始终先核对当前设备适用资料中的故障码索引，不使用向量相似度代替精确报码。
 - **扫描件 PDF OCR**：文字版 PDF 开箱即用；如需解析纯图片扫描件 PDF，需在本机安装 `tesseract` 及中英文语言包（`OCR_LANG=chi_sim+eng`）。
 

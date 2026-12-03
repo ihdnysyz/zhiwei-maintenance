@@ -65,7 +65,7 @@ def delete_session(session_id: str, request: Request, user=Depends(actor), db=De
         for turn in session_turns(db, user.org, session):
             if turn.id not in retained:
                 db.delete(turn)
-            elif turn.status == "queued":
+            elif turn.status in {"queued", "streaming"}:
                 turn.change("done", decision="expired", referenceIds=[], answer="来源对话已删除，未完成的回答已取消。")
         session.change("deleted", title="", sequence=0)
         audit(db, user.org, user, "删除诊断对话", session.id, request.state.request_id)
@@ -182,8 +182,10 @@ def send_stream(session_id: str, body: Message, request: Request, user=Depends(a
                 s_row = find(write_db, org, "session", id=sid, lock=True)
                 t_row = find(write_db, org, "turn", id=turn_id, lock=True)
                 u_row = find(write_db, org, "user", key=user_key)
-                if not s_row or s_row.status == "deleted" or not t_row or t_row.status != "streaming" or not u_row:
+                if (not s_row or s_row.status == "deleted" or not t_row or t_row.status != "streaming"
+                        or not u_row or u_row.status != "active"):
                     raise ValueError("会话已不可用")
+                device_for(write_db, u_row, s_row.data["deviceId"])
                 finish_answer(write_db, org, s_row, t_row, result)
                 write_db.flush()
                 view_payload = turn_view(write_db, u_row, t_row, s_row)
